@@ -3,23 +3,19 @@
 #include "task.h"
 #include "queue.h"
 
-/* ================== Cau hinh ================== */
-#define OLED_TASK_STACK         128     /* word */
-#define OLED_QUEUE_LEN          8       /* du cho 1 man hinh 8 dong */
-#define OLED_BOOT_DELAY_MS      100     /* SSD1306 can thoi gian on dinh nguon truoc khi khoi tao */
+#define OLED_TASK_STACK         128
+#define OLED_QUEUE_LEN          8
+#define OLED_BOOT_DELAY_MS      100
 
-/* ================== Bien noi bo ================== */
 static QueueHandle_t xOledQueue = NULL;
 
 static void vTaskOled(void *pvParameters);
-
-/* ================== Ham public ================== */
 
 BaseType_t xTaskOledCreate(UBaseType_t uxPriority)
 {
     xOledQueue = xQueueCreate(OLED_QUEUE_LEN, sizeof(Oled_Message));
     if (xOledQueue == NULL) {
-        return pdFAIL;                       /* het heap */
+        return pdFAIL;
     }
     return xTaskCreate(vTaskOled, "OLED", OLED_TASK_STACK, NULL, uxPriority, NULL);
 }
@@ -30,7 +26,7 @@ BaseType_t xTaskOledPrint(uint8_t ucLine, uint8_t ucInverse, const char *pcText,
     uint8_t      ucLen = 0;
 
     if (ucLine >= OLED_LINES) {
-        return pdFAIL;                       /* dong khong hop le */
+        return pdFAIL;
     }
 
     xMsg.ucLine    = ucLine;
@@ -44,22 +40,6 @@ BaseType_t xTaskOledPrint(uint8_t ucLine, uint8_t ucInverse, const char *pcText,
     return xQueueSendToBack(xOledQueue, &xMsg, xTicksToWait);
 }
 
-BaseType_t xTaskOledClear(TickType_t xTicksToWait)
-{
-    Oled_Message xMsg;
-
-    xMsg.ucLine    = OLED_LINE_CLEAR;
-    xMsg.ucInverse = 0;
-    xMsg.cText[0]  = '\0';
-
-    return xQueueSendToBack(xOledQueue, &xMsg, xTicksToWait);
-}
-
-/* ================== Task ================== */
-
-/* Gatekeeper (slide p2, Vi du 16): phan lon thoi gian Blocked cho queue,
- * nhan duoc dong nao thi ve dong do. Luc ve, I2C1 truyen bang ngat va task nay
- * Blocked cho ISR bao xong, nen cac task khac (ca task LED cung uu tien) van chay. */
 static void vTaskOled(void *pvParameters)
 {
     Oled_Message xMsg;
@@ -67,7 +47,7 @@ static void vTaskOled(void *pvParameters)
     (void)pvParameters;
 
     vTaskDelay(OLED_BOOT_DELAY_MS / portTICK_RATE_MS);
-    oled_init();                            /* cau hinh I2C1 + SSD1306, xoa man hinh */
+    oled_init();
 
     for (;;)
     {
@@ -75,10 +55,6 @@ static void vTaskOled(void *pvParameters)
             continue;
         }
 
-        if (xMsg.ucLine == OLED_LINE_CLEAR) {
-            oled_clear();
-        } else {
-            oled_write_line(xMsg.ucLine, xMsg.cText, xMsg.ucInverse);
-        }
+        oled_write_line(xMsg.ucLine, xMsg.cText, xMsg.ucInverse);
     }
 }

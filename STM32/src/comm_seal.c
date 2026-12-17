@@ -1,4 +1,3 @@
-/* Protobuf + AES-128-GCM: khung LOG / ket qua / trang thai (chieu len), ten + lenh (chieu xuong). Xem comm_seal.h, comm_key.h. */
 #include "comm_seal.h"
 #include <string.h>
 #include "comm_pb.h"
@@ -8,8 +7,8 @@
 
 _Static_assert(COMM_SEAL_HDR == AES_GCM_IV_BYTES && COMM_SEAL_TAG == AES_GCM_TAG_BYTES, "bo cuc khung");
 
-static AesGcm xCtx;         /* chieu len: log */
-static AesGcm xCtxDown;     /* chieu xuong: ten + lenh */
+static AesGcm xCtx;
+static AesGcm xCtxDown;
 
 void CommSeal_Init(void)
 {
@@ -27,14 +26,13 @@ size_t CommSeal_Event(const Comm_Log *pxLog, uint8_t *pucOut, size_t uxCap)
     if (uxCap < COMM_SEAL_OVERHEAD) {
         return 0U;
     }
-    /* Protobuf ghi thang vao cho cua no trong payload roi ma hoa tai cho: khong can bo dem rieng */
     uxLen = CommPb_EncodeEvent(pxLog, pucOut + COMM_SEAL_HDR, uxCap - COMM_SEAL_OVERHEAD);
     if (uxLen == 0U) {
         return 0U;
     }
     Comm_PutLe(pucOut, pxLog->device, 4);
-    Comm_PutLe(pucOut + 4, pxLog->event >> 32, 4);          /* boot ID */
-    Comm_PutLe(pucOut + 8, pxLog->event & 0xFFFFFFFFUL, 4); /* bo dem */
+    Comm_PutLe(pucOut + 4, pxLog->event >> 32, 4);
+    Comm_PutLe(pucOut + 8, pxLog->event & 0xFFFFFFFFUL, 4);
     AesGcm_Encrypt(&xCtx, pucOut, NULL, 0U, pucOut + COMM_SEAL_HDR, pucOut + COMM_SEAL_HDR, uxLen,
                    pucOut + COMM_SEAL_HDR + uxLen);
     return uxLen + COMM_SEAL_OVERHEAD;
@@ -88,7 +86,6 @@ int CommSeal_OpenName(Comm_Frame *pxFrame, uint32_t ulBoot, uint8_t *pucId, uint
     uint16_t usId;
     size_t   n;
 
-    /* Ten rong cua ID 0 ma hoa thanh 0 byte Protobuf: do dai dung bang COMM_SEAL_OVERHEAD van hop le */
     if (pxFrame->length < COMM_SEAL_OVERHEAD || p[11] >= COMM_USER_MAX ||
         Comm_GetLe(p, 4) != COMM_DEVICE_ID || Comm_GetLe(p + 4, 4) != ulBoot) {
         return 0;

@@ -19,11 +19,6 @@ void led_init(void)
     led_off();
 }
 
-void led_on(void)
-{
-    GPIO_ResetBits(LED_PORT, LED_PIN);      /* muc 0 = sang */
-}
-
 void led_off(void)
 {
     GPIO_SetBits(LED_PORT, LED_PIN);

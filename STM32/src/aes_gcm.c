@@ -1,6 +1,3 @@
-/* AES-128-GCM gon cho STM32F103 (NIST SP 800-38D). Xem aes_gcm.h.
- * Khong re nhanh / tra bang theo du lieu bi mat ngoai S-box; F103 khong co cache du lieu
- * nen tra S-box khong lo thoi gian qua cache. */
 #include "aes_gcm.h"
 #include <string.h>
 
@@ -28,7 +25,6 @@ static uint8_t prvXtime(uint8_t x)
     return (uint8_t)((x << 1) ^ ((uint8_t)(0U - (x >> 7)) & 0x1BU));
 }
 
-/* Trang thai AES xep theo cot: s[cot*4 + hang], dung thu tu byte cua khoi vao */
 static void prvAesBlock(const uint8_t *pucRk, const uint8_t pucIn[16], uint8_t pucOut[16])
 {
     uint8_t s[16], t[16];
@@ -38,12 +34,12 @@ static void prvAesBlock(const uint8_t *pucRk, const uint8_t pucIn[16], uint8_t p
         s[i] = pucIn[i] ^ pucRk[i];
     }
     for (r = 1U; r <= 10U; r++) {
-        for (c = 0U; c < 4U; c++) {                     /* SubBytes + ShiftRows */
+        for (c = 0U; c < 4U; c++) {
             for (i = 0U; i < 4U; i++) {
                 t[c * 4U + i] = ucSbox[s[((c + i) & 3U) * 4U + i]];
             }
         }
-        if (r != 10U) {                                 /* MixColumns (vong cuoi khong co) */
+        if (r != 10U) {
             for (c = 0U; c < 16U; c += 4U) {
                 a0 = t[c]; a1 = t[c + 1U]; a2 = t[c + 2U]; a3 = t[c + 3U];
                 u = a0 ^ a1 ^ a2 ^ a3;
@@ -60,7 +56,6 @@ static void prvAesBlock(const uint8_t *pucRk, const uint8_t pucIn[16], uint8_t p
     memcpy(pucOut, s, 16U);
 }
 
-/* y = y * H trong GF(2^128), bit dau tien cua khoi la he so bac 0 (quy uoc GCM) */
 static void prvGfMulH(const AesGcm *pxCtx, uint8_t y[16])
 {
     uint32_t x[4], z[4] = { 0U, 0U, 0U, 0U }, v[4], m;
@@ -72,7 +67,7 @@ static void prvGfMulH(const AesGcm *pxCtx, uint8_t y[16])
         v[i] = pxCtx->h[i];
     }
     for (i = 0U; i < 128U; i++) {
-        m = 0U - ((x[i >> 5] >> (31U - (i & 31U))) & 1U);   /* mat na thay cho if: thoi gian co dinh */
+        m = 0U - ((x[i >> 5] >> (31U - (i & 31U))) & 1U);
         z[0] ^= v[0] & m; z[1] ^= v[1] & m; z[2] ^= v[2] & m; z[3] ^= v[3] & m;
         m = 0U - (v[3] & 1U);
         v[3] = (v[3] >> 1) | (v[2] << 31);
@@ -88,7 +83,6 @@ static void prvGfMulH(const AesGcm *pxCtx, uint8_t y[16])
     }
 }
 
-/* GHASH tren du lieu, khoi cuoi thieu thi coi nhu dem 0 */
 static void prvGhash(const AesGcm *pxCtx, uint8_t y[16], const uint8_t *pucData, size_t uxLen)
 {
     size_t i;
@@ -111,7 +105,7 @@ void AesGcm_Init(AesGcm *pxCtx, const uint8_t pucKey[AES_GCM_KEY_BYTES])
     memcpy(rk, pucKey, 16U);
     for (i = 16U; i < 176U; i += 4U) {
         memcpy(t, &rk[i - 4U], 4U);
-        if ((i & 15U) == 0U) {                          /* RotWord + SubWord + Rcon */
+        if ((i & 15U) == 0U) {
             u = t[0];
             t[0] = ucSbox[t[1]] ^ ucRcon[(i >> 4) - 1U];
             t[1] = ucSbox[t[2]];
@@ -131,7 +125,6 @@ void AesGcm_Init(AesGcm *pxCtx, const uint8_t pucKey[AES_GCM_KEY_BYTES])
     }
 }
 
-/* CTR + GHASH chung cho 2 chieu; GHASH luon tinh tren ban ma */
 static void prvCrypt(const AesGcm *pxCtx, const uint8_t *pucIv, const uint8_t *pucAad, size_t uxAadLen,
                      const uint8_t *pucIn, uint8_t *pucOut, size_t uxLen, int iEncrypt, uint8_t pucTag[16])
 {
@@ -142,28 +135,28 @@ static void prvCrypt(const AesGcm *pxCtx, const uint8_t *pucIv, const uint8_t *p
     memset(y, 0, sizeof(y));
     prvGhash(pxCtx, y, pucAad, uxAadLen);
 
-    memcpy(cb, pucIv, 12U);                             /* J0 = IV || 0x00000001 */
+    memcpy(cb, pucIv, 12U);
     cb[12] = 0U; cb[13] = 0U; cb[14] = 0U; cb[15] = 1U;
     for (uxOff = 0U; uxOff < uxLen; uxOff += 16U) {
         n = (uxLen - uxOff < 16U) ? (uxLen - uxOff) : 16U;
-        for (i = 15U; i >= 12U; i--) {                  /* inc32: chi 32 bit cuoi */
+        for (i = 15U; i >= 12U; i--) {
             if (++cb[i] != 0U) { break; }
         }
         prvAesBlock(pxCtx->rk, cb, ks);
-        if (!iEncrypt) { prvGhash(pxCtx, y, pucIn + uxOff, n); }   /* doc truoc khi bi ghi de */
+        if (!iEncrypt) { prvGhash(pxCtx, y, pucIn + uxOff, n); }
         for (i = 0U; i < n; i++) {
             pucOut[uxOff + i] = pucIn[uxOff + i] ^ ks[i];
         }
         if (iEncrypt) { prvGhash(pxCtx, y, pucOut + uxOff, n); }
     }
 
-    ullBits = (uint64_t)uxAadLen * 8U;                  /* khoi do dai: len(A) || len(C), bit, big-endian */
+    ullBits = (uint64_t)uxAadLen * 8U;
     for (i = 0U; i < 8U; i++) { y[i] ^= (uint8_t)(ullBits >> (56U - 8U * i)); }
     ullBits = (uint64_t)uxLen * 8U;
     for (i = 0U; i < 8U; i++) { y[8U + i] ^= (uint8_t)(ullBits >> (56U - 8U * i)); }
     prvGfMulH(pxCtx, y);
 
-    cb[12] = 0U; cb[13] = 0U; cb[14] = 0U; cb[15] = 1U;  /* tag = GHASH ^ AES(K, J0) */
+    cb[12] = 0U; cb[13] = 0U; cb[14] = 0U; cb[15] = 1U;
     prvAesBlock(pxCtx->rk, cb, ks);
     for (i = 0U; i < 16U; i++) {
         pucTag[i] = y[i] ^ ks[i];
@@ -187,10 +180,10 @@ int AesGcm_Decrypt(const AesGcm *pxCtx, const uint8_t pucIv[AES_GCM_IV_BYTES],
 
     prvCrypt(pxCtx, pucIv, pucAad, uxAadLen, pucIn, pucOut, uxLen, 0, ucCalc);
     for (i = 0U; i < 16U; i++) {
-        ucDiff |= ucCalc[i] ^ pucTag[i];                /* so sanh thoi gian co dinh */
+        ucDiff |= ucCalc[i] ^ pucTag[i];
     }
     if (ucDiff != 0U) {
-        memset(pucOut, 0, uxLen);                       /* khong de lo ban ro chua xac thuc */
+        memset(pucOut, 0, uxLen);
         return 0;
     }
     return 1;

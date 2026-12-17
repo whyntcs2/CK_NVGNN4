@@ -1,9 +1,3 @@
-// door.proto - ban tin dau cuoi STM32 <-> Edge (de cuong muc 3 "Dong goi du lieu").
-// Dung chung: STM32 (nanopb), ESP32 (nanopb, tam thoi doi log ve dang cu cho Apps Script),
-// Edge (thu vien protobuf Python). Ban sao giong het nam o project ESP32 STM32-bootloader:
-// sua o mot ben thi chep sang ben kia.
-//
-// Chi so truong 1..15 ton 1 byte tag. proto3 khong gui truong bang 0 / false / rong.
 syntax = "proto3";
 package door;
 
@@ -11,57 +5,52 @@ enum Method     { METHOD_UNKNOWN = 0; METHOD_FINGER = 1; METHOD_PIN = 2; METHOD_
 enum Result     { RESULT_FAIL = 0; RESULT_OK = 1; RESULT_WARN = 2; }
 enum DoorAction { DOOR_CLOSE = 0; DOOR_OPEN = 1; DOOR_UNKNOWN = 2; }
 
-// door/01/event (QoS 1): 1 su kien ra vao / he thong. STM32 gui trong khung LOG (type 2).
 message AccessEvent {
-  uint32 device        = 1;   // ma cua (COMM_DEVICE_ID)
-  uint32 boot_id       = 2;   // lan khoi dong STM32 (journal trong Flash)
-  uint32 counter       = 3;   // thu tu su kien trong lan khoi dong; (boot_id, counter) la ma chong trung
-  uint32 epoch         = 4;   // gio UTC (giay), chi co nghia khi time_valid
+  uint32 device        = 1;
+  uint32 boot_id       = 2;
+  uint32 counter       = 3;
+  uint32 epoch         = 4;
   bool   time_valid    = 5;
-  optional uint32 user = 6;   // ID nguoi dung; bo trong khi khong xac dinh duoc (van tay la...)
+  optional uint32 user = 6;
   Method method        = 7;
   Result result        = 8;
-  DoorAction door      = 9;   // lenh gui servo, khong phai cam bien cua
-  uint32 reason        = 10;  // bang ma ly do thong nhat 24/11 (0: mo cua ... 14: khoi dong)
+  DoorAction door      = 9;
+  uint32 reason        = 10;
 }
 
 enum LockState { LOCK_NORMAL = 0; LOCK_LOCKED = 1; LOCK_OTA = 2; }
 
-// door/01/status (retained): trang thai khoa. Lam o buoc MQTT.
 message DoorStatus {
   uint32 device            = 1;
   LockState lock           = 2;
-  uint32 lock_seconds_left = 3;   // con bao lau het tam khoa
+  uint32 lock_seconds_left = 3;
   bool door_open           = 4;
-  bool sensor_ok           = 5;   // AS608 tra loi binh thuong
-  uint32 fingerprints      = 6;   // so mau van tay trong AS608
-  uint32 firmware          = 7;   // COMM_FIRMWARE_VERSION
+  bool sensor_ok           = 5;
+  uint32 fingerprints      = 6;
+  uint32 firmware          = 7;
 }
 
 enum CommandType { CMD_NONE = 0; CMD_OPEN_DOOR = 1; CMD_DELETE_USER = 2; CMD_DELETE_FINGER = 3; }
 
-// door/01/cmd (QoS 1): lenh tu Edge. Lam o buoc dieu khien tu xa.
 message Command {
   uint32 device    = 1;
-  uint32 boot_id   = 2;   // phai bang boot ID hien tai cua STM32: lenh cua lan khoi dong truoc bi tu choi
-  uint32 counter   = 3;   // tang dan; khong lon hon counter da nhan thi tu choi (chong phat lai)
+  uint32 boot_id   = 2;
+  uint32 counter   = 3;
   CommandType type = 4;
-  uint32 user      = 5;   // ID cho CMD_DELETE_USER / CMD_DELETE_FINGER
+  uint32 user      = 5;
 }
 
 enum CommandStatus {
   CMD_DONE = 0; CMD_REJECT_LOCKED = 1; CMD_REJECT_REPLAY = 2; CMD_REJECT_INVALID = 3; CMD_FAILED = 4;
 }
 
-// door/01/cmd_result (QoS 1): ket qua thuc hien lenh.
 message CommandResult {
   uint32 device        = 1;
-  uint32 counter       = 2;   // counter cua lenh duoc tra loi
+  uint32 counter       = 2;
   CommandStatus status = 3;
 }
 
-// door/01/users/<id> (retained): ten 1 nguoi dung.
 message UserName {
   uint32 id   = 1;
-  string name = 2;            // chu HOA khong dau, toi da 16 ky tu (vua 1 dong OLED)
+  string name = 2;
 }

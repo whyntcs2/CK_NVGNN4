@@ -33,7 +33,7 @@ static void buzzer_tone_start(uint16_t frequency_hz)
     RCC_GetClocksFreq(&clocks);
     timer_clock = clocks.PCLK1_Frequency;
     if ((RCC->CFGR & RCC_CFGR_PPRE1) != 0U) timer_clock *= 2U;
-    prescaler = (timer_clock / 1000000U) - 1U; /* 1 MHz timer counter */
+    prescaler = (timer_clock / 1000000U) - 1U;
     period = (1000000U / frequency_hz) - 1U;
     if (period > 0xFFFFU) period = 0xFFFFU;
 
@@ -69,8 +69,8 @@ void buzzer_init(void)
 
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_AFIO | BUZZER_GPIO_CLK, ENABLE);
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM3, ENABLE);
-    GPIO_PinRemapConfig(GPIO_Remap_SWJ_JTAGDisable, ENABLE); /* Keep SWD, free PB4 */
-    GPIO_PinRemapConfig(GPIO_PartialRemap_TIM3, ENABLE);    /* TIM3_CH1 -> PB4 */
+    GPIO_PinRemapConfig(GPIO_Remap_SWJ_JTAGDisable, ENABLE);
+    GPIO_PinRemapConfig(GPIO_PartialRemap_TIM3, ENABLE);
 
     gpio.GPIO_Pin = BUZZER_GPIO_PIN;
     gpio.GPIO_Speed = GPIO_Speed_50MHz;
@@ -158,16 +158,4 @@ void buzzer_enrollment(void)
 void buzzer_security_warning(void)
 {
     buzzer_start_pattern(warning_pattern, (uint8_t)(sizeof(warning_pattern) / sizeof(warning_pattern[0])));
-}
-
-void buzzer_set_state(BuzzerState state)
-{
-    switch (state) {
-    case BUZZER_ACCESS_GRANTED: buzzer_access_granted(); break;
-    case BUZZER_ACCESS_DENIED: buzzer_access_denied(); break;
-    case BUZZER_ENROLLMENT: buzzer_enrollment(); break;
-    case BUZZER_SECURITY_WARNING: buzzer_security_warning(); break;
-    case BUZZER_IDLE:
-    default: buzzer_idle(); break;
-    }
 }

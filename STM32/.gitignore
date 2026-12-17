@@ -10,4 +10,5 @@ keys/
 *.sfw
 edge/config.ini
 edge/events.db*
-edge/target/
+edge/__pycache__/
+edge/.venv/

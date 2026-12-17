@@ -1,0 +1,6 @@
+config.ini
+events.db
+events.db-*
+__pycache__/
+*.pyc
+.venv/
