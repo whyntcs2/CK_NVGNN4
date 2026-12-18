@@ -4,9 +4,17 @@ Dashboard giám sát cửa cho [Development V2](https://github.com/whyntcs2/CK_N
 
 ## Chạy trên máy Edge
 
-**Xem thử không cần phần cứng.** Sau khi tải nhánh về máy, mở [edge/dashboard.html](edge/dashboard.html) bằng trình duyệt từ ổ đĩa. Giữ tệp CSS và JS cùng thư mục. Menu mô phỏng cho phép thử vân tay, PIN, mở từ xa, lỗi cảm biến, tạm khóa, trạng thái quá hạn và mất kết nối. Chế độ HTTP không dùng dữ liệu mẫu.
+**Xem thử không cần phần cứng.** Sau khi tải nhánh về máy, mở [edge/dashboard.html](edge/dashboard.html) bằng trình duyệt từ ổ đĩa. Giữ tệp CSS và JS cùng thư mục. Chọn **Mô phỏng** ở góc phải để thử vân tay, PIN, mở từ xa, lỗi cảm biến, tạm khóa, trạng thái quá hạn và mất kết nối. Chế độ HTTP không dùng dữ liệu mẫu.
 
-**Dùng với thiết bị.** Chạy từ thư mục gốc với Python 3.10 trở lên. Dùng lại cấu hình Development của đúng thiết bị. Nếu máy đã chạy Edge, dừng tiến trình cũ rồi khởi động lại với cờ mới để tránh trùng MQTT client ID.
+### Các màn hình
+
+- **Tổng quan** hiển thị chế độ khóa, lệnh mở gần nhất và 5 hoạt động mới nhất. Chạm vào từng dòng để xem thời gian, phương thức và ID khi có dữ liệu.
+- **Nhật ký** hỗ trợ tìm tên, ID, lọc kết quả và xuất CSV cho các sự kiện khớp trong 100 bản ghi gần nhất. Tệp có thể chứa tên và lịch sử cá nhân. Chỉ chia sẻ với người có quyền xem.
+- **Thiết bị** cho biết nguồn dữ liệu của từng ngoại vi khi chạm vào thẻ. Biểu tượng chuông mở danh sách cảnh báo và các lượt thất bại. Biểu tượng trăng hoặc mặt trời đổi giao diện tối và sáng.
+
+### Dùng với thiết bị
+
+Chạy từ thư mục gốc với Python 3.10 trở lên. Dùng lại cấu hình Development của đúng thiết bị. Nếu máy đã chạy Edge, dừng tiến trình cũ rồi khởi động lại với cờ mới để tránh trùng MQTT client ID.
 
 ```sh
 python -m pip install -r edge/requirements.txt

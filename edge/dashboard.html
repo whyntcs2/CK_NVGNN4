@@ -2,129 +2,301 @@
 <html lang="vi">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <title>LockScope · Giám sát cửa</title>
     <link rel="stylesheet" href="dashboard.css" />
   </head>
   <body>
     <header>
-      <div>
-        <div class="brand">
-          <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
-            <rect x="1" y="1" width="34" height="34" rx="10" fill="#007665" />
+      <div class="wrap top">
+        <a class="brand" href="#home" aria-label="LockScope · Tổng quan">
+          <svg viewBox="0 0 40 40" aria-hidden="true">
+            <defs>
+              <linearGradient id="logo" x2=".9" y2="1">
+                <stop stop-color="#8177ff" />
+                <stop offset="1" stop-color="#4839dc" />
+              </linearGradient>
+            </defs>
+            <rect width="40" height="40" rx="13" fill="url(#logo)" />
             <path
-              d="M12 16v-4a6 6 0 0 1 12 0v4M10 15h16v13H10zM18 20v3"
+              d="M10 17 20 8.8 30 17v10a3 3 0 0 1-3 3H13a3 3 0 0 1-3-3z"
               stroke="white"
-              stroke-width="2.3"
+              stroke-width="2.4"
+              fill="none"
               stroke-linejoin="round"
-              stroke-linecap="round"
-            /></svg
-          >LockScope
+            />
+            <circle cx="20" cy="20" r="2.7" fill="white" />
+            <path d="M20 21v4" stroke="white" stroke-linecap="round" stroke-width="2.6" /></svg
+          >LockScope</a
+        >
+        <nav aria-label="Điều hướng">
+          <a href="#home" data-icon="grid">Tổng quan</a>
+          <a href="#history" data-icon="history">Nhật ký</a>
+          <a href="#devices" data-icon="chip">Thiết bị</a>
+        </nav>
+        <div class="tools">
+          <button id="theme" class="iconBtn" data-icon="moon" aria-label="Bật giao diện tối"></button>
+          <button id="alerts" class="iconBtn" data-icon="bell" aria-label="Xem cảnh báo"></button>
+          <span class="bar"></span>
+          <button id="mode" class="mode" data-icon="flask">
+            <span id="modeText">Chỉ đọc</span><span data-icon="down"></span>
+          </button>
         </div>
-        <span class="badge" id="mode"></span>
       </div>
     </header>
-    <main>
-      <div class="row title">
+    <main class="wrap">
+      <div class="heading">
         <div>
-          <h1 id="title">Giám sát cửa</h1>
-          <small id="stamp" class="stamp">Đang đọc dữ liệu…</small>
-        </div>
-        <div class="tools">
-          <select id="scene" aria-label="Tình huống mô phỏng" hidden>
-            <option value="ok">Vân tay hợp lệ</option>
-            <option value="pin">Mở bằng PIN</option>
-            <option value="remote">Lệnh từ xa</option>
-            <option value="fail">Lỗi AS608</option>
-            <option value="lock">Tạm khóa</option>
-            <option value="old">Trạng thái quá hạn</option>
-            <option value="lost">Mất kết nối</option></select
-          ><button id="refresh">Làm mới</button><a id="jump" href="#peripherals">Xem ngoại vi ↓</a>
-        </div>
-      </div>
-      <div role="status" id="notice" class="alert warn" hidden></div>
-      <div class="grid">
-        <article class="hero">
-          <svg
-            class="mark"
-            viewBox="0 0 80 92"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="3.2"
-            stroke-linecap="round"
-            aria-hidden="true"
-          >
-            <path
-              d="M7 23C22-4 61-2 74 24M3 47C3 0 78 1 77 48M9 63C18 48 3 23 40 23C72 23 70 48 66 64M18 73C31 55 12 32 40 32C64 32 63 61 52 79M27 80C41 61 23 41 40 41C54 41 53 67 41 85M40 51C42 65 38 75 34 82M74 56L73 60"
-            />
-          </svg>
-          <div class="cap">Lệnh mở gần nhất</div>
-          <div class="value" id="who"></div>
-          <div class="sub" id="how"></div>
-          <div class="bottom"><span id="when" class="badge"></span></div>
-        </article>
-        <article>
-          <div class="cap">Chế độ khóa</div>
-          <div class="value" id="lock"></div>
-          <div id="detail" class="sub"></div>
-          <div class="bottom"><span class="badge" id="fresh"></span></div>
-        </article>
-        <article>
-          <div class="cap">Cánh cửa</div>
-          <div class="value">Chưa đo được</div>
-          <div class="sub">Chưa có cảm biến đóng/mở.</div>
-          <div class="bottom"><span class="badge" id="servo"></span></div>
-        </article>
-      </div>
-      <div class="columns">
-        <section>
-          <div class="row">
-            <h2>Nhật ký truy cập</h2>
-            <small id="count"></small>
+          <div class="title">
+            <h1 id="title">Cửa 01</h1>
+            <span id="online" class="tag">Đang tải</span>
           </div>
-          <div class="filters">
-            <input
-              id="query"
-              type="search"
-              placeholder="Tìm tên hoặc ID"
-              aria-label="Tìm tên hoặc ID"
-            /><select id="filter" aria-label="Lọc sự kiện">
+          <div class="muted" id="stamp">Đang đọc dữ liệu…</div>
+        </div>
+        <button id="refresh" class="btn" data-icon="refresh" aria-label="Làm mới">
+          <span>Làm mới</span>
+        </button>
+      </div>
+      <div id="notice" hidden role="status"></div>
+      <div id="home" class="layout">
+        <article id="hero" class="hero">
+          <svg class="art" viewBox="0 0 340 260" aria-hidden="true">
+            <defs>
+              <linearGradient id="edge" x1="0" y1="0" x2="1" y2=".22">
+                <stop stop-color="#1b2038" />
+                <stop offset=".3" stop-color="#8b91ad" />
+                <stop offset=".73" stop-color="#393d58" />
+                <stop offset="1" stop-color="#13152a" />
+              </linearGradient>
+              <linearGradient id="frame" x1="0" y1="0" x2=".76" y2=".87">
+                <stop stop-color="#fafbff" />
+                <stop offset=".12" stop-color="#989dba" />
+                <stop offset=".45" stop-color="#2e3048" />
+                <stop offset=".79" stop-color="#171926" />
+                <stop offset="1" stop-color="#aeb6ce" />
+              </linearGradient>
+              <linearGradient id="glass" x1="0" y1="0" x2=".94" y2=".6">
+                <stop stop-color="#4f536e" />
+                <stop offset=".55" stop-color="#181c31" />
+                <stop offset="1" stop-color="#090c18" />
+              </linearGradient>
+              <linearGradient id="handle" x1="0" y1="0" x2=".01" y2="1">
+                <stop stop-color="#aeb2c8" />
+                <stop offset=".1" stop-color="#5d6072" />
+                <stop offset=".28" stop-color="#343747" />
+                <stop offset=".67" stop-color="#222537" />
+                <stop offset=".93" stop-color="#101324" />
+                <stop offset="1" stop-color="#373b4d" />
+              </linearGradient>
+              <linearGradient id="shine" x1="0" y1="0" x2=".25" y2=".95">
+                <stop stop-color="#fff" stop-opacity=".19" />
+                <stop offset="1" stop-color="#fff" stop-opacity=".01" />
+              </linearGradient>
+              <filter id="drop" x="-80%" y="-70%" width="300%" height="320%">
+                <feGaussianBlur stdDeviation="10" />
+              </filter>
+              <filter id="glow" x="-100%" y="-100%" width="300%" height="300%">
+                <feGaussianBlur stdDeviation="3.5" />
+              </filter>
+            </defs>
+            <g fill="none" stroke="#fff" transform="translate(197 131)">
+              <circle r="102" stroke-opacity=".23" />
+              <circle r="136" stroke-opacity=".17" />
+              <circle r="171" stroke-opacity=".13" />
+              <circle r="208" stroke-opacity=".09" />
+              <path
+                d="M-102 0a102 102 0 0 1 83-100M50 126a136 136 0 0 0 86-126"
+                stroke-opacity=".55"
+                stroke-linecap="round"
+              />
+              <g fill="white" stroke="none">
+                <circle cx="-93" cy="-42" r="3" />
+                <circle cx="93" cy="99" r="3" />
+                <circle cx="-150" cy="82" r="2" opacity=".65" />
+              </g>
+            </g>
+            <g transform="translate(194 128) rotate(12) skewY(-4)">
+              <g fill="#151452" opacity=".45" filter="url(#drop)" transform="translate(16 17)">
+                <rect x="-35" y="-106" width="83" height="218" rx="25" />
+                <rect x="-121" y="17" width="150" height="29" rx="14" />
+              </g>
+              <rect
+                x="-32"
+                y="-110"
+                width="82"
+                height="220"
+                rx="25"
+                fill="url(#edge)"
+                stroke="#b3bbeb"
+                stroke-width=".7"
+              />
+              <rect x="-42" y="-110" width="84" height="220" rx="25" fill="url(#frame)" />
+              <rect x="-39.5" y="-107" width="78" height="214" rx="23" fill="#0e1020" />
+              <rect
+                x="-37"
+                y="-104.5"
+                width="73.5"
+                height="209"
+                rx="21"
+                fill="url(#glass)"
+                stroke="#777b92"
+                stroke-width=".6"
+              />
+              <path d="M-37-10v-73a21 21 0 0 1 21-21H15a21 21 0 0 1 21 21v1Z" fill="url(#shine)" />
+              <rect x="-9" y="-93" width="18" height="2.8" rx="1.4" fill="#0c1022" />
+              <circle cx="5" cy="-91.6" r="1.2" fill="var(--light)" />
+              <g fill="#ebeeff" font-size="10.6" font-family="Arial,sans-serif" text-anchor="middle">
+                <text x="-19" y="-69">1</text>
+                <text x="0" y="-69">2</text>
+                <text x="19" y="-69">3</text>
+                <text x="-19" y="-50">4</text>
+                <text x="0" y="-50">5</text>
+                <text x="19" y="-50">6</text>
+                <text x="-19" y="-31">7</text>
+                <text x="0" y="-31">8</text>
+                <text x="19" y="-31">9</text>
+                <text x="-19" y="-10">∗</text>
+                <text x="0" y="-12">0</text>
+                <text x="19" y="-12">#</text>
+              </g>
+              <circle cy="31" r="27" fill="#080916" stroke="url(#frame)" stroke-width="2" />
+              <circle cy="31" r="23" fill="url(#edge)" />
+              <g transform="translate(-5 31) rotate(-1)">
+                <rect
+                  x="-127"
+                  y="-14"
+                  width="137"
+                  height="37"
+                  rx="17"
+                  fill="#080d20"
+                  opacity=".58"
+                  filter="url(#glow)"
+                />
+                <rect x="-129" y="-19" width="148" height="40" rx="19" fill="#111327" />
+                <rect
+                  x="-131"
+                  y="-21"
+                  width="152"
+                  height="39"
+                  rx="18.5"
+                  fill="url(#handle)"
+                  stroke="url(#frame)"
+                />
+                <path d="M-126-14q4-6 14-6H-2" stroke="#d9defd" opacity=".65" fill="none" />
+                <circle cy="-1" r="16" fill="#090d1b" stroke="#4e5265" />
+                <circle
+                  cy="-1"
+                  r="13"
+                  stroke="var(--light)"
+                  fill="none"
+                  filter="url(#glow)"
+                  stroke-width="3"
+                />
+                <circle cy="-1" r="13" stroke="var(--light)" fill="#151b29" stroke-width="1.7" />
+                <g
+                  transform="translate(-8 -9) scale(.67)"
+                  fill="none"
+                  stroke="var(--light)"
+                  stroke-linecap="round"
+                  stroke-width="1.45"
+                >
+                  <path
+                    d="M2 11C3-2 22-2 22 12M6 20c1-3 1-6 1-9 0-7 11-7 11 0 0 4-.6 8-2 11M10 22c2-4 2-7 2-11M2 16l.4-2M21 16l.6-2"
+                  />
+                </g>
+              </g>
+              <path d="M-6 76h12m-12 4H6" stroke="#8b8da2" stroke-width="1.4" stroke-linecap="round" />
+            </g>
+          </svg>
+          <div class="heroCopy">
+            <div class="label" data-icon="shield">Chế độ khóa</div>
+            <h2 id="lock">Đang tải</h2>
+            <div id="detail"></div>
+            <div class="heroBottom">
+              <div data-icon="pulse"><span id="servo"></span></div>
+              <div data-icon="door">Cửa chưa có cảm biến</div>
+            </div>
+          </div>
+        </article>
+        <article class="panel recent">
+          <div class="sectionTitle">
+            <h2>Lệnh mở gần nhất</h2>
+            <button
+              id="lastBtn"
+              class="iconBtn"
+              data-icon="arrow"
+              aria-label="Chi tiết lệnh mở gần nhất"
+            ></button>
+          </div>
+          <div class="person">
+            <span id="avatar"></span>
+            <div>
+              <h3 id="who"></h3>
+              <p id="how"></p>
+            </div>
+          </div>
+          <div class="recentTime">
+            <span data-icon="clock" id="when"></span><span data-icon="calendar" id="day"></span>
+          </div>
+        </article>
+      </div>
+      <div class="layout" id="lower">
+        <section class="panel activity" id="activity">
+          <div class="sectionTitle">
+            <h2 id="actTitle">Hoạt động gần đây</h2>
+            <a class="link" href="#history" id="viewAll">Xem tất cả <span data-icon="right"></span></a
+            ><button class="btn" id="export" data-icon="save" hidden>Xuất CSV</button>
+          </div>
+          <div id="filters" hidden>
+            <label data-icon="search"
+              ><input id="query" type="search" placeholder="Tìm tên hoặc ID" aria-label="Tìm tên hoặc ID"
+            /></label>
+            <select aria-label="Lọc kết quả" id="filter">
               <option value="all">Mọi sự kiện</option>
               <option value="open">Lệnh mở</option>
               <option value="err">Thất bại</option>
               <option value="warn">Cảnh báo</option>
-              <option value="sys">Hệ thống</option></select
-            ><button id="clear">Xóa lọc</button>
+              <option value="sys">Hệ thống</option>
+            </select>
+            <button id="clear" class="iconBtn" aria-label="Xóa bộ lọc" data-icon="reset"></button>
           </div>
-          <table>
-            <thead>
-              <tr>
-                <th>Thời gian</th>
-                <th>Người dùng</th>
-                <th>Sự kiện</th>
-                <th>Kết quả</th>
-              </tr>
-            </thead>
-            <tbody id="logs"></tbody>
-          </table>
-          <div class="row pager">
-            <span id="range"></span>
-            <div class="tools">
-              <button id="prev" aria-label="Trang trước">‹</button
-              ><button id="next" aria-label="Trang sau">›</button>
-            </div>
+          <div id="logs"></div>
+          <div class="pager" hidden>
+            <span id="range"></span
+            ><button id="prev" class="iconBtn" aria-label="Trang trước" data-icon="left"></button
+            ><button id="next" class="iconBtn" aria-label="Trang tiếp" data-icon="right"></button>
           </div>
         </section>
-        <section id="peripherals">
-          <h2>Kết nối và ngoại vi</h2>
-          <div id="devices"></div>
-          <div class="note">
-            AS608 báo tình trạng giao tiếp. Kiểm tra trực tiếp các ngoại vi chưa có tín hiệu phản hồi.
+        <section class="panel hardware" id="hardware">
+          <div class="sectionTitle">
+            <h2 id="hardwareTitle">Kết nối và thiết bị</h2>
+            <a class="link" id="more" href="#devices">Chi tiết <span data-icon="right"></span></a
+            ><span id="fresh"></span>
           </div>
+          <div id="deviceList"></div>
+          <div id="unmeasured" hidden></div>
         </section>
       </div>
       <footer id="foot"></footer>
     </main>
+    <dialog id="popup" aria-labelledby="dialogTitle">
+      <div class="sectionTitle">
+        <h2 id="dialogTitle"></h2>
+        <button class="iconBtn" id="close" data-icon="close" aria-label="Đóng"></button>
+      </div>
+      <div id="content"></div>
+      <label id="scenarios" hidden
+        >Tình huống mô phỏng<select id="scene" hidden>
+          <option value="ok">Vân tay hợp lệ</option>
+          <option value="pin">Mở bằng PIN</option>
+          <option value="remote">Mở từ xa</option>
+          <option value="fail">Lỗi AS608</option>
+          <option value="lock">Tạm khóa</option>
+          <option value="old">Trạng thái quá hạn</option>
+          <option value="lost">Mất kết nối</option>
+        </select></label
+      >
+    </dialog>
     <script src="dashboard.js"></script>
   </body>
 </html>
