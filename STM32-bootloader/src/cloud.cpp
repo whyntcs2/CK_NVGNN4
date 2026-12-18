@@ -15,7 +15,7 @@
 #define MQTT_READ_BUF       512U
 #define MQTT_WRITE_BUF      (COMM_PAYLOAD_MAX + 64U)
 #define MQTT_KEEPALIVE_S    10
-#define MQTT_TIMEOUT_MS     5000
+#define MQTT_TIMEOUT_MS     10000
 
 static volatile uint8_t ucState = CLOUD_STATE_UNKNOWN;
 
@@ -157,9 +157,11 @@ static void vTaskCloud(void *pvParameters)
 {
     uint32_t ulNextLog   = 0;
     uint32_t ulNextConn  = 0;
-    uint32_t ulRetry     = CLOUD_RETRY_MIN_MS;
-    uint32_t ulConnRetry = CLOUD_RETRY_MIN_MS;
+    uint32_t ulRetry         = CLOUD_RETRY_MIN_MS;
+    uint32_t ulConnRetry     = CLOUD_RETRY_MIN_MS;
     uint32_t ulNow;
+    uint8_t  ucEverConnected = 0;
+    uint8_t  ucConnFails     = 0;
 
     (void)pvParameters;
     Serial.println("[CLOUD] Task cloud chay");
@@ -174,7 +176,10 @@ static void vTaskCloud(void *pvParameters)
             if (xMqtt.connected()) {
                 xMqtt.disconnect();
             }
-            ucState = CLOUD_STATE_ERROR;
+            xMqttNet.stop();
+            ucState     = ucEverConnected ? CLOUD_STATE_ERROR : CLOUD_STATE_UNKNOWN;
+            ulNextConn  = 0;
+            ulConnRetry = CLOUD_RETRY_MIN_MS;
             vTaskDelay(1000 / portTICK_PERIOD_MS);
             continue;
         }
@@ -183,15 +188,26 @@ static void vTaskCloud(void *pvParameters)
         if (xMqtt.connected()) {
             xMqtt.loop();
         } else if (net_epoch() == 0U) {
+            ucState = ucEverConnected ? CLOUD_STATE_ERROR : CLOUD_STATE_UNKNOWN;
             vTaskDelay(1000 / portTICK_PERIOD_MS);
             continue;
         } else if ((int32_t)(ulNow - ulNextConn) >= 0) {
             if (prvMqttConnect()) {
-                ulConnRetry = CLOUD_RETRY_MIN_MS;
+                ucEverConnected = 1;
+                ucConnFails     = 0;
+                ulConnRetry     = CLOUD_RETRY_MIN_MS;
             } else {
-                ucState     = CLOUD_STATE_ERROR;
-                ulNextConn  = millis() + ulConnRetry;
-                ulConnRetry = (ulConnRetry * 2UL > CLOUD_RETRY_MAX_MS) ? CLOUD_RETRY_MAX_MS : ulConnRetry * 2UL;
+                if (ucConnFails < 255U) {
+                    ucConnFails++;
+                }
+                if (!ucEverConnected && ucConnFails == 1U) {
+                    ucState    = CLOUD_STATE_UNKNOWN;
+                    ulNextConn = millis() + 2000UL;
+                } else {
+                    ucState     = CLOUD_STATE_ERROR;
+                    ulNextConn  = millis() + ulConnRetry;
+                    ulConnRetry = (ulConnRetry * 2UL > CLOUD_RETRY_MAX_MS) ? CLOUD_RETRY_MAX_MS : ulConnRetry * 2UL;
+                }
             }
         }
 
@@ -222,6 +238,7 @@ static int prvMqttConnect(void)
     if (net_epoch() == 0U) {
         return 0;
     }
+    xMqttNet.stop();
     if (!xMqtt.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASS)) {
         Serial.printf("[MQTT] Ket noi loi (err %d, rc %d)\n", (int)xMqtt.lastError(), (int)xMqtt.returnCode());
         return 0;
@@ -230,6 +247,7 @@ static int prvMqttConnect(void)
         !xMqtt.publish(MQTT_TOPIC_ONLINE, "1", true, 1)) {
         Serial.printf("[MQTT] Subscribe / bao online loi (err %d)\n", (int)xMqtt.lastError());
         xMqtt.disconnect();
+        xMqttNet.stop();
         return 0;
     }
     ucState = CLOUD_STATE_OK;

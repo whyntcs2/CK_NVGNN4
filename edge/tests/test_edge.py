@@ -2,6 +2,7 @@ import hashlib
 from pathlib import Path
 import sqlite3
 import struct
+import sys
 import tempfile
 import unittest
 
@@ -10,12 +11,16 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+EDGE_DIR = Path(__file__).resolve().parent.parent
+if str(EDGE_DIR) not in sys.path:
+    sys.path.insert(0, str(EDGE_DIR))
+
 import edge
 import fwsign
 import names
 from proto import AccessEvent, Command, CommandResult, DoorStatus, UserName
 import remote
-from store import Outcome, REASON_REPLAY, Store, redact_key
+from store import Outcome, REASON_REPLAY, Store
 
 TEST_KEY = bytes(range(16))
 
@@ -97,17 +102,17 @@ class EdgeTests(unittest.TestCase):
             reboot.counter = 1
             self.assertEqual(edge.handle(aes, store, seal_event(aes, reboot)), Outcome.NEW)
 
-            rows = store.unsent(10)
-            self.assertEqual([(r.boot, r.counter) for r in rows], [(0, 1), (5, 123), (5, 124), (6, 1)])
-            self.assertEqual((rows[0].method, rows[0].result, rows[0].reason), (3, 2, REASON_REPLAY))
+            rows = store.recent_events(1, 10)
+            self.assertEqual([(r["boot"], r["counter"]) for r in rows], [(6, 1), (0, 1), (5, 124), (5, 123)])
+            self.assertEqual((rows[1]["method"], rows[1]["result"], rows[1]["reason"]), (3, 2, REASON_REPLAY))
             self.assertEqual(store.latest_boot(1), 6)
-            self.assertEqual(
-                edge.sheet_record(rows[1]),
-                bytes.fromhex("010000007b0000000500000060643b69020001010100010061643b69"),
-            )
-            self.assertEqual(edge.sheet_record(rows[2])[16:18], b"\xff\xff")
-            store.mark_sent(rows[:1])
-            self.assertEqual(len(store.unsent(10)), 3)
+            last = store.last_open_event(1)
+            assert last is not None
+            self.assertEqual((last["boot"], last["counter"], last["user"]), (6, 1, 2))
+            store.set_user(0, "Trần Nguyễn Nhật Tân")
+            self.assertEqual(store.list_users(), [(0, "Trần Nguyễn Nhật Tân")])
+            store.delete_user(0)
+            self.assertEqual(store.list_users(), [])
         finally:
             store.close()
 
@@ -125,33 +130,24 @@ class EdgeTests(unittest.TestCase):
         self.assertEqual(edge.parse_key(both, "COMM_AES_KEY"), TEST_KEY)
         self.assertEqual(edge.parse_key(both, "COMM_AES_KEY_DOWN"), bytes([0x11] * 16))
 
-    def test_redacts_apps_script_key_from_error_logs(self) -> None:
-        msg = "https://script.google.com/macros/s/abc/exec?k=SECRET123&a=log&d=00: timeout (SECRET123)"
-        safe = redact_key(msg, "SECRET123")
-        self.assertNotIn("SECRET123", safe)
-        self.assertIn("k=***&a=log", safe)
-        safe_q = redact_key("error at https://example.com?a=1&k=MY_TOKEN", "")
-        self.assertNotIn("MY_TOKEN", safe_q)
-        self.assertTrue(safe_q.endswith("k=***"))
-
 
 class NamesTests(unittest.TestCase):
-    def test_parses_like_esp32_did(self) -> None:
-        rows = names.parse_users(
-            "OK\n0|TRAN NGUYEN NHAT TAN\r\n3|AN\n3|TRUNG ID\nx|SAI\n4|\n"
-            "5|QUA DAI 17 KY TUX\n7|BINH\n40|NGOAI 0..31\n"
-        )
-        self.assertEqual(rows, [(3, "AN"), (7, "BINH")])
-        self.assertIsNone(names.parse_users("Loi: sai khoa"))
-        self.assertEqual(names.parse_users("OK"), [])
+    def test_validates_and_strips_for_oled(self) -> None:
+        self.assertEqual(names.validate_name("  Trần   Nguyễn Nhật Tân \r"), "Trần Nguyễn Nhật Tân")
+        self.assertEqual(names.to_oled_name("Trần Nguyễn Nhật Tân"), "Tran Nguyen Nhat Tan")
+        self.assertEqual(names.to_oled_name("Đỗ Minh Đức"), "Do Minh Duc")
+        self.assertEqual(len(names.to_oled_name("Nguyen Van Dai Hon Hai Muoi Mot Ky Tu")), names.NAME_MAX)
+        for bad in ("", "   ", "A" * (names.DISPLAY_NAME_MAX + 1), "BAD\x07NAME", "😀"):
+            with self.assertRaises(ValueError):
+                names.validate_name(bad)
 
     def test_seals_one_user_per_message_and_t_never_repeats(self) -> None:
         aes = AESGCM(bytes([7] * 16))
-        msg = names.seal_name(aes, 1, 376, 0x123456, 7, "BINH")
+        msg = names.seal_name(aes, 1, 376, 0x123456, 7, "Tran Nguyen Nhat Tan")
         self.assertEqual(msg[:12], bytes([1, 0, 0, 0, 0x78, 1, 0, 0, 0x56, 0x34, 0x12, 7]))
-        self.assertEqual(len(msg), 12 + 8 + 16)
+        self.assertEqual(len(msg), 12 + 24 + 16)
         plain = aes.decrypt(msg[:12], msg[12:], None)
-        self.assertEqual(UserName.decode(plain), UserName(id=7, name="BINH"))
+        self.assertEqual(UserName.decode(plain), UserName(id=7, name="Tran Nguyen Nhat Tan"))
         self.assertEqual(len(names.seal_name(aes, 1, 376, 1, 7, "")), 12 + 2 + 16)
         self.assertEqual(len(names.seal_name(aes, 1, 376, 1, 0, "")), 12 + 16)
 
@@ -253,11 +249,11 @@ class RemoteTests(unittest.TestCase):
         try:
             rem = remote.Remote(AESGCM(TEST_KEY), AESGCM(TEST_KEY), 1)
             rem.on_result(store, msg)
-            self.assertEqual(len(store.unsent(10)), 1)
-            self.assertEqual(store.unsent(10)[0].reason, REASON_REPLAY)
+            self.assertEqual(len(store.recent_events(1, 10)), 1)
+            self.assertEqual(store.recent_events(1, 10)[0]["reason"], REASON_REPLAY)
             self.assertEqual(rem._boot, 9)
             rem.on_result(store, msg)
-            self.assertEqual(len(store.unsent(10)), 1)
+            self.assertEqual(len(store.recent_events(1, 10)), 1)
         finally:
             store.close()
 
@@ -337,7 +333,7 @@ class FwSignTests(unittest.TestCase):
 
 class RepoIntegrationTests(unittest.TestCase):
     def test_existing_events_db_readable_with_store_queries(self) -> None:
-        db_path = Path(__file__).resolve().parent / "events.db"
+        db_path = EDGE_DIR / "events.db"
         if not db_path.exists():
             self.skipTest("events.db not present")
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -349,7 +345,7 @@ class RepoIntegrationTests(unittest.TestCase):
             conn.close()
 
     def test_parses_real_stm32_comm_files_if_present(self) -> None:
-        root = Path(__file__).resolve().parent.parent
+        root = EDGE_DIR.parent
         key_h = root / "STM32" / "include" / "comm_key.h"
         if key_h.exists():
             txt = key_h.read_text(encoding="utf-8", errors="replace")

@@ -1,13 +1,13 @@
-"""Shared logging, key redaction, HTTP helper, and SQLite Store."""
+"""Shared logging and SQLite Store (fully local, no Google Sheets)."""
 
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 import sqlite3
+import sys
 import threading
 import time
-import urllib.parse
-import urllib.request
 
 from proto import AccessEvent
 
@@ -15,46 +15,24 @@ SEAL_HDR = 12
 SEAL_TAG = 16
 REASON_REPLAY = 18
 
+_LOG_LOCK = threading.Lock()
+_LOG_BUF: deque[str] = deque(maxlen=300)
+
 
 def log(msg: str) -> None:
-    print(f"{datetime.now().strftime('%H:%M:%S')} {msg}", flush=True)
+    line = f"{datetime.now().strftime('%H:%M:%S')} {msg}"
+    with _LOG_LOCK:
+        _LOG_BUF.append(line)
+    if sys.stdout is not None:
+        try:
+            print(line, flush=True)
+        except OSError:
+            pass
 
 
-def redact_key(text: str, key: str) -> str:
-    s = text if not key else text.replace(key, "***")
-    out: list[str] = []
-    rest = s
-    while True:
-        pos = rest.find("k=")
-        if pos == -1:
-            break
-        preceded_ok = pos == 0 or rest[pos - 1] in ("?", "&")
-        out.append(rest[: pos + 2])
-        rest = rest[pos + 2 :]
-        if preceded_ok:
-            out.append("***")
-            end = len(rest)
-            for idx, ch in enumerate(rest):
-                if ch == "&" or ch.isspace() or ch in ('"', "'", ")"):
-                    end = idx
-                    break
-            rest = rest[end:]
-    out.append(rest)
-    return "".join(out)
-
-
-def http_get(url: str, params: list[tuple[str, str]], key: str, timeout: float = 20.0) -> str:
-    parts = urllib.parse.urlsplit(url)
-    query_items = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-    query_items.extend(params)
-    full_url = urllib.parse.urlunsplit(
-        (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query_items), parts.fragment)
-    )
-    try:
-        with urllib.request.urlopen(full_url, timeout=timeout) as resp:
-            return resp.read().decode("utf-8", errors="replace")
-    except Exception as exc:
-        raise RuntimeError(redact_key(str(exc), key)) from exc
+def get_logs() -> list[str]:
+    with _LOG_LOCK:
+        return list(_LOG_BUF)
 
 
 @dataclass
@@ -79,10 +57,14 @@ class Outcome(Enum):
     BAD = "bad"
 
 
+EVENT_COLUMNS = "boot,counter,epoch,time_valid,user,method,result,door,reason,rx_epoch,edge_epoch"
+
+
 class Store:
     def __init__(self, path: str) -> None:
         self._lock = threading.Lock()
         self._db = sqlite3.connect(path, timeout=10.0, check_same_thread=False, isolation_level=None)
+        self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA busy_timeout=10000")
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=NORMAL")
@@ -94,6 +76,7 @@ class Store:
                 PRIMARY KEY (device, boot, counter))"""
         )
         self._db.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER)")
+        self._db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
 
     def add(self, ev: AccessEvent, rx_epoch: int) -> Outcome:
         with self._lock:
@@ -178,44 +161,36 @@ class Store:
                 self._db.execute("ROLLBACK")
                 raise
 
-    def unsent(self, limit: int) -> list[Row]:
+    def recent_events(self, device: int, limit: int = 100) -> list[dict]:
         with self._lock:
             rows = self._db.execute(
-                """SELECT device, boot, counter, epoch, time_valid, user, method, result, door, reason, rx_epoch
-                   FROM events WHERE sent=0 ORDER BY device, boot, counter LIMIT ?""",
-                (limit,),
+                f"SELECT {EVENT_COLUMNS} FROM events WHERE device=? ORDER BY rowid DESC LIMIT ?",
+                (device, limit),
             ).fetchall()
-            return [
-                Row(
-                    device=r[0],
-                    boot=r[1],
-                    counter=r[2],
-                    epoch=r[3],
-                    time_valid=bool(r[4]),
-                    user=r[5],
-                    method=r[6],
-                    result=r[7],
-                    door=r[8],
-                    reason=r[9],
-                    rx_epoch=r[10],
-                )
-                for r in rows
-            ]
+            return [dict(r) for r in rows]
 
-    def mark_sent(self, rows: list[Row]) -> None:
-        if not rows:
-            return
+    def last_open_event(self, device: int) -> dict | None:
         with self._lock:
-            self._db.execute("BEGIN")
-            try:
-                self._db.executemany(
-                    "UPDATE events SET sent=1 WHERE device=? AND boot=? AND counter=?",
-                    [(r.device, r.boot, r.counter) for r in rows],
-                )
-                self._db.execute("COMMIT")
-            except Exception:
-                self._db.execute("ROLLBACK")
-                raise
+            row = self._db.execute(
+                f"""SELECT {EVENT_COLUMNS} FROM events
+                    WHERE device=? AND boot>0 AND result=1 AND door=1 AND reason IN (0,15)
+                    ORDER BY boot DESC, counter DESC LIMIT 1""",
+                (device,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_users(self) -> list[tuple[int, str]]:
+        with self._lock:
+            rows = self._db.execute("SELECT id, name FROM users ORDER BY id").fetchall()
+            return [(int(r[0]), str(r[1])) for r in rows]
+
+    def set_user(self, uid: int, name: str) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO users (id, name) VALUES (?, ?)", (uid, name))
+
+    def delete_user(self, uid: int) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM users WHERE id=?", (uid,))
 
     def close(self) -> None:
         with self._lock:

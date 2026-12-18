@@ -1,4 +1,5 @@
 # Secrets & credentials (KHONG dua len git / KHONG dong goi nop bai)
+*.key
 STM32/keys/*.key
 STM32/include/comm_key.h
 STM32-bootloader/include/config.h
@@ -12,5 +13,9 @@ edge/events.db-*
 edge/__pycache__/
 edge/*.pyc
 edge/.venv/
+edge/build/
+edge/dist/
+edge/*.exe
+edge/*.spec
 *.sfw
 *.zip

@@ -8,7 +8,7 @@
 #define COMM_FRAME_MAX   (COMM_PAYLOAD_MAX + 10U)
 #define COMM_LOG_SEAL_MAX 96U
 #define COMM_USER_MAX    32U
-#define COMM_NAME_MAX    16U
+#define COMM_NAME_MAX    21U
 
 #define COMM_REJECT_BAD_DATA    1U
 #define COMM_REJECT_FULL        2U

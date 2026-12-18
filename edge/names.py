@@ -1,38 +1,42 @@
-"""Google Sheet user-name sync over encrypted retained MQTT topics."""
+"""Local SQLite user-name sync over encrypted retained MQTT topics."""
 
-from collections.abc import Callable
 import struct
+import threading
 import time
+import unicodedata
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import paho.mqtt.client as mqtt
 
 from proto import UserName
-from store import Store, http_get, log
+from store import Store, log
 
 USER_MAX = 32
-NAME_MAX = 16
+NAME_MAX = 21
+DISPLAY_NAME_MAX = 64
 T_EPOCH = 1_767_225_600
 
 
-def parse_users(body: str) -> list[tuple[int, str]] | None:
-    lines = body.split("\n")
-    if not lines or not lines[0].startswith("OK"):
-        return None
-    out: list[tuple[int, str]] = []
-    for raw_line in lines[1:]:
-        id_part, sep, name_part = raw_line.partition("|")
-        if not sep:
-            continue
-        name = name_part.rstrip("\r")
-        id_s = id_part.strip()
-        if not id_s.isdigit():
-            continue
-        uid = int(id_s)
-        ok_name = bool(name) and len(name) <= NAME_MAX and all(0x20 <= ord(c) <= 0x7E for c in name)
-        if uid < USER_MAX and ok_name and not any(i == uid for i, _ in out):
-            out.append((uid, name))
-    return out
+def to_oled_name(name: str) -> str:
+    """Strip Vietnamese diacritics and clamp to printable ASCII <= NAME_MAX for OLED."""
+    s = unicodedata.normalize("NFKD", name.replace("Đ", "D").replace("đ", "d"))
+    ascii_only = "".join(c for c in s if not unicodedata.combining(c) and 0x20 <= ord(c) <= 0x7E)
+    return " ".join(ascii_only.split())[:NAME_MAX].rstrip()
+
+
+def validate_name(raw_name: str) -> str:
+    """Validate and normalize a UTF-8 display name for desktop UI + OLED."""
+    cleaned = raw_name.rstrip("\r")
+    if not all(ord(c) >= 0x20 and ord(c) != 0x7F for c in cleaned):
+        raise ValueError("Ten chua ky tu khong hop le")
+    name = " ".join(cleaned.split())
+    if not name:
+        raise ValueError("Ten khong duoc de trong")
+    if len(name) > DISPLAY_NAME_MAX:
+        raise ValueError(f"Ten toi da {DISPLAY_NAME_MAX} ky tu")
+    if not to_oled_name(name):
+        raise ValueError("Ten phai co it nhat 1 chu cai hoac chu so")
+    return name
 
 
 def seal_name(aes: AESGCM, device: int, boot: int, t: int, user_id: int, name: str) -> bytes:
@@ -68,55 +72,35 @@ def next_t(store: Store, now_unix: int) -> int:
     return t
 
 
-def fetch(url: str, key: str) -> list[tuple[int, str]]:
-    body = http_get(url, [("k", key), ("a", "users")], key)
-    users = parse_users(body)
-    if users is None:
-        raise RuntimeError(f"Sheet tra loi: {body[:60]}")
-    return users
-
-
 def worker(
     store: Store,
     client: mqtt.Client,
     aes: AESGCM,
     device: int,
     topic: str,
-    url: str,
-    key: str,
-    period_sec: float,
-    on_names: Callable[[list[tuple[int, str]]], None] | None = None,
+    wake: threading.Event | None = None,
+    stop_event: threading.Event | None = None,
 ) -> None:
-    info = client.publish(topic, b"", qos=1, retain=True)
-    if info.rc != mqtt.MQTT_ERR_SUCCESS:
-        log(f"[TEN] Khong xoa duoc retained cu tren {topic}: {mqtt.error_string(info.rc)}")
-
-    rows: list[tuple[int, str]] | None = None
-    fetched: float | None = None
+    cleared_legacy = False
     published: list[tuple[int, str] | None] = [None] * USER_MAX
 
-    while True:
-        now_mono = time.monotonic()
-        if fetched is None or (now_mono - fetched) >= period_sec:
-            fetched = now_mono
-            try:
-                rows = fetch(url, key)
-            except Exception as exc:
-                log(f"[TEN] Lay bang ten loi ({exc})")
-                if on_names:
-                    on_names([])
-            else:
-                if on_names:
-                    on_names(rows)
+    while stop_event is None or not stop_event.is_set():
+        if not cleared_legacy and client.is_connected():
+            info = client.publish(topic, b"", qos=1, retain=True)
+            if info.rc == mqtt.MQTT_ERR_SUCCESS:
+                cleared_legacy = True
 
         try:
+            rows = store.list_users()
             boot = store.latest_boot(device)
         except Exception as exc:
             log(f"[TEN] Loi SQLite: {exc}")
+            rows = None
             boot = None
 
-        if rows is not None and boot is not None:
-            todo = changes(published, boot, rows)
+        if rows is not None and boot is not None and client.is_connected():
+            oled_rows = [(uid, to_oled_name(name)) for uid, name in rows]
+            todo = changes(published, boot, oled_rows)
             if todo:
                 try:
                     t = next_t(store, int(time.time()))
@@ -129,11 +113,16 @@ def worker(
                             sent += 1
                         else:
                             log(f"[TEN] Gui ID {uid} loi ({mqtt.error_string(pub_info.rc)})")
-                    log(
-                        f"[TEN] Gui {sent} ban tin ten (moi nguoi 1 topic {topic}/<ID>) cho boot {boot}, "
-                        f"T = {t}, hien co {len(rows)} nguoi"
-                    )
+                    if sent:
+                        log(
+                            f"[TEN] Gui {sent} ban tin ten ({topic}/<ID>) cho boot {boot}, "
+                            f"T = {t}, hien co {len(rows)} nguoi"
+                        )
                 except Exception as exc:
                     log(f"[TEN] {exc}")
 
-        time.sleep(2)
+        if wake is not None:
+            wake.wait(2.0)
+            wake.clear()
+        else:
+            time.sleep(2)

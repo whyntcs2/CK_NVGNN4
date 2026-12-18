@@ -1,8 +1,10 @@
-"""Door-edge daemon: MQTT (TLS) -> AES-128-GCM -> Protobuf -> SQLite + Google Sheet."""
+"""Door-edge service & desktop entrypoint: MQTT (TLS) -> AES-128-GCM -> Protobuf -> SQLite."""
 
 import argparse
 import configparser
-from datetime import datetime
+import csv
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import queue
 import sqlite3
@@ -16,11 +18,14 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import paho.mqtt.client as mqtt
 from paho.mqtt.enums import CallbackAPIVersion
 
-from dashboard import Dashboard, serve
 import names
-from proto import AccessEvent, ProtoError
+from proto import AccessEvent, DoorStatus, ProtoError
 from remote import Remote
-from store import Outcome, REASON_REPLAY, Row, SEAL_HDR, SEAL_TAG, Store, http_get, log
+from store import Outcome, REASON_REPLAY, SEAL_HDR, SEAL_TAG, Store, get_logs, log
+
+STALE_SECONDS = 90
+SERVO_SECONDS = 3
+VN_TZ = timezone(timedelta(hours=7))
 
 REASONS = [
     "Mo cua",
@@ -45,6 +50,97 @@ REASONS = [
 ]
 METHODS = ["?", "Van tay", "PIN", "He thong"]
 RESULTS = ["SAI", "DUNG", "CANH BAO"]
+
+REASONS_VI = [
+    "Lệnh mở",
+    "Vân tay không khớp",
+    "Sai PIN",
+    "Chuyển sang PIN",
+    "Tạm khóa",
+    "Đặt lại thời gian khóa",
+    "Tiếp tục khóa",
+    "Gỡ tạm khóa",
+    "Hết hạn khóa",
+    "Sai PIN quản trị",
+    "Thêm ID",
+    "Xóa ID",
+    "Đăng ký lại vân tay",
+    "Đổi PIN",
+    "Khởi động",
+    "Lệnh mở từ xa",
+    "Xóa ID từ xa",
+    "Xóa vân tay từ xa",
+    "Phát hiện phát lại",
+]
+METHODS_VI = ["Chưa rõ", "Vân tay", "PIN", "Hệ thống"]
+RESULTS_VI = ["Thất bại", "Thành công", "Cảnh báo"]
+
+
+def is_open_event(ev: dict) -> bool:
+    return ev.get("result") == 1 and ev.get("door") == 1 and ev.get("reason") in (0, 15)
+
+
+def event_method_vi(ev: dict) -> str:
+    if ev.get("reason") == 15:
+        return "Từ xa qua Edge"
+    m = ev.get("method", 0)
+    return METHODS_VI[m] if 0 <= m < len(METHODS_VI) else "Chưa rõ"
+
+
+def event_who_vi(ev: dict) -> str:
+    if ev.get("reason") == 15:
+        return "Từ xa qua Edge"
+    uid = ev.get("user")
+    if uid is None:
+        return "Hệ thống" if ev.get("method") == 3 else "Chưa rõ ID"
+    return ev.get("name") or f"ID {uid}"
+
+
+def event_desc_vi(ev: dict) -> str:
+    reason = ev.get("reason", -1)
+    if reason == 0:
+        return "Lệnh mở bằng " + event_method_vi(ev).lower().replace("pin", "PIN")
+    return REASONS_VI[reason] if 0 <= reason < len(REASONS_VI) else "Sự kiện khác"
+
+
+def event_time_info(ev: dict) -> tuple[int, str]:
+    if ev.get("time_valid") and (ev.get("epoch") or 0) > 0:
+        return int(ev["epoch"]), ""
+    if (ev.get("rx_epoch") or 0) > 0:
+        return int(ev["rx_epoch"]), "ESP nhận"
+    return int(ev.get("edge_epoch") or 0), "Edge ghi"
+
+
+def format_vn_time(epoch: int, with_date: bool = True) -> str:
+    if epoch <= 0:
+        return "Chưa rõ thời gian"
+    dt = datetime.fromtimestamp(epoch, tz=VN_TZ)
+    return dt.strftime("%H:%M:%S · %d/%m/%Y" if with_date else "%H:%M:%S")
+
+
+def export_events_csv(events: list[dict], path: Path) -> None:
+    def safe_cell(val: object) -> str:
+        s = "" if val is None else str(val)
+        return ("'" + s) if s.lstrip().startswith(("=", "+", "@", "-")) else s
+
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Thời gian", "Nguồn giờ", "Người dùng", "ID", "Phương thức", "Sự kiện", "Kết quả"])
+        for ev in events:
+            sec, src = event_time_info(ev)
+            res = ev.get("result", -1)
+            res_txt = RESULTS_VI[res] if 0 <= res < len(RESULTS_VI) else "Chưa rõ"
+            writer.writerow(
+                [
+                    safe_cell(format_vn_time(sec, with_date=True)),
+                    safe_cell(src or "STM32"),
+                    safe_cell(event_who_vi(ev)),
+                    safe_cell("" if ev.get("user") is None else ev["user"]),
+                    safe_cell(event_method_vi(ev)),
+                    safe_cell(event_desc_vi(ev)),
+                    safe_cell(res_txt),
+                ]
+            )
 
 
 def parse_key(header: str, name: str) -> bytes:
@@ -116,25 +212,6 @@ def open_event(aes: AESGCM, msg: bytes) -> tuple[int, AccessEvent]:
     return rx_epoch, ev
 
 
-def sheet_record(r: Row) -> bytes:
-    seq = (r.boot << 32) | r.counter
-    user16 = r.user if (r.user is not None and 0 <= r.user <= 0xFFFF) else 0xFFFF
-    return struct.pack(
-        "<IQIHBBBBBBI",
-        r.device,
-        seq,
-        r.epoch,
-        user16,
-        r.method & 0xFF,
-        r.result & 0xFF,
-        r.door & 0xFF,
-        r.reason & 0xFF,
-        1 if r.time_valid else 0,
-        0,
-        r.rx_epoch,
-    )
-
-
 def describe(ev: AccessEvent) -> str:
     user = "--" if ev.user is None else str(ev.user)
     when = "chua co gio"
@@ -172,49 +249,304 @@ def handle(aes: AESGCM, store: Store, msg: bytes) -> Outcome:
     return outcome
 
 
-def sheet_worker(store: Store, url: str, key: str, batch: int) -> None:
-    wait = 10
-    while True:
-        try:
-            rows = store.unsent(batch)
-        except Exception as exc:
-            log(f"[SHEET] Loi SQLite: {exc}")
-            time.sleep(wait)
-            continue
+class EdgeService:
+    """Thread-safe controller bridging MQTT, SQLite, encrypted commands, and the desktop UI."""
 
-        if not rows:
-            time.sleep(2)
-            continue
+    def __init__(
+        self,
+        store: Store,
+        aes: AESGCM,
+        aes_down: AESGCM,
+        device: int,
+        mqtt_cfg: dict | None = None,
+        topic: str = "door/+/event",
+        names_topic: str = "door/01/users",
+        ota_cfg: dict | None = None,
+        client: mqtt.Client | None = None,
+    ) -> None:
+        self.store = store
+        self.aes = aes
+        self.aes_down = aes_down
+        self.device = device
+        self.prefix = f"door/{device:02d}/"
+        self.cmd_topic = f"door/{device:02d}/cmd"
+        self.names_topic = names_topic
+        self.topics = [topic, "door/+/cmd_result", "door/+/status", "door/+/online"]
+        self.remote = Remote(aes, aes_down, device)
+        self.mqtt_cfg = mqtt_cfg or {}
+        self.ota_cfg = ota_cfg or {}
 
-        hex_data = b"".join(sheet_record(r) for r in rows).hex()
+        self._mu = threading.Lock()
+        self._broker = False
+        self._online: bool | None = None
+        self._status: dict | None = None
+        self._status_at: float | None = None
+        self._connected_at = 0.0
+        self._last_cmd_result: str | None = None
+
+        self._msg_queue: queue.Queue[tuple[float, mqtt.MQTTMessage]] = queue.Queue()
+        self._names_wake = threading.Event()
+        self._stop = threading.Event()
+
+        if client is not None:
+            self.client = client
+        else:
+            cli = mqtt.Client(
+                callback_api_version=CallbackAPIVersion.VERSION2,
+                client_id=self.mqtt_cfg.get("client_id", "door-edge-01"),
+                clean_session=False,
+                protocol=mqtt.MQTTv311,
+                manual_ack=True,
+            )
+            cli.username_pw_set(self.mqtt_cfg.get("user", ""), self.mqtt_cfg.get("password", ""))
+            cli.tls_set()
+            cli.reconnect_delay_set(min_delay=5, max_delay=5)
+            cli.on_connect = self._on_connect
+            cli.on_disconnect = self._on_disconnect
+            cli.on_message = self._on_message
+            self.client = cli
+
+    def connection(self, connected: bool) -> None:
+        with self._mu:
+            self._broker = connected
+            self._connected_at = time.monotonic()
+            self._online = None
+            self._status = None
+            self._status_at = None
+
+    def observe_online(self, topic: str, payload: bytes, retained: bool, received: float) -> None:
+        with self._mu:
+            if not self._broker or received < self._connected_at:
+                return
+            if topic == self.prefix + "online":
+                if payload == b"0":
+                    self._online = False
+                    self._status = None
+                    self._status_at = None
+                elif payload == b"1" and not retained:
+                    self._online = True
+
+    def observe_status(
+        self,
+        topic: str,
+        payload: bytes,
+        retained: bool,
+        received: float,
+        accepted: DoorStatus | None,
+    ) -> None:
+        with self._mu:
+            if not self._broker or received < self._connected_at:
+                return
+            if (
+                topic == self.prefix + "status"
+                and not retained
+                and accepted is not None
+                and accepted.device == self.device
+                and accepted.lock in (0, 1, 2)
+            ):
+                self._status = asdict(accepted)
+                self._status_at = received
+                self._online = True
+
+    def snapshot(self) -> dict:
+        with self._mu:
+            age = int(time.monotonic() - self._status_at) if self._status_at is not None else None
+            fresh = self._broker and bool(self._online) and age is not None and age < STALE_SECONDS
+            state = dict(self._status) if (fresh and self._status is not None) else None
+            if state and state["door_open"] and age is not None and age >= SERVO_SECONDS:
+                state["door_open"] = None
+            data: dict = {
+                "device": self.device,
+                "broker": self._broker,
+                "online": self._online,
+                "age": age,
+                "status": state,
+                "events": [],
+                "last": None,
+                "users": [],
+                "last_cmd_result": self._last_cmd_result,
+                "logs": get_logs(),
+            }
         try:
-            body = http_get(url, [("k", key), ("a", "log"), ("d", hex_data)], key)
-            if not body.startswith("OK"):
-                raise RuntimeError(f"Sheet tra loi: {body[:60]}")
-            store.mark_sent(rows)
-            log(f"[SHEET] Da gui {len(rows)} su kien")
-            wait = 10
-        except Exception as exc:
-            log(f"[SHEET] Loi ({exc}), thu lai sau {wait}s")
-            time.sleep(wait)
-            wait = min(wait * 2, 60)
+            user_rows = self.store.list_users()
+            name_map = dict(user_rows)
+            events = self.store.recent_events(self.device, 100)
+            last = self.store.last_open_event(self.device)
+        except sqlite3.Error:
+            data["dbError"] = True
+            return data
+
+        for ev in events:
+            uid = ev.get("user")
+            if uid is not None and ev.get("reason") != 15 and uid in name_map:
+                ev["name"] = name_map[uid]
+        if last is not None:
+            uid = last.get("user")
+            if uid is not None and last.get("reason") != 15 and uid in name_map:
+                last["name"] = name_map[uid]
+
+        data["events"] = events
+        data["last"] = last
+        data["users"] = [
+            {"id": uid, "name": name, "oled": names.to_oled_name(name)} for uid, name in user_rows
+        ]
+        return data
+
+    def save_user(self, uid: int, raw_name: str) -> dict:
+        if not isinstance(uid, int) or isinstance(uid, bool) or not (0 <= uid < names.USER_MAX):
+            raise ValueError(f"ID phải từ 0 đến {names.USER_MAX - 1}")
+        name = names.validate_name(raw_name)
+        self.store.set_user(uid, name)
+        self._names_wake.set()
+        oled = names.to_oled_name(name)
+        log(f"[TEN] Luu ID {uid}: {name} (OLED: {oled})")
+        return {"id": uid, "name": name, "oled": oled}
+
+    def delete_user(self, uid: int) -> None:
+        if not isinstance(uid, int) or isinstance(uid, bool) or not (0 <= uid < names.USER_MAX):
+            raise ValueError(f"ID phải từ 0 đến {names.USER_MAX - 1}")
+        self.store.delete_user(uid)
+        self._names_wake.set()
+        log(f"[TEN] Da xoa ten ID {uid}")
+
+    def send_command(self, cmd_text: str) -> str:
+        with self._mu:
+            connected = self._broker
+        if not connected:
+            raise RuntimeError("Chưa kết nối MQTT tới broker")
+        msg = self.remote.command(self.store, cmd_text, int(time.time()))
+        if msg is None:
+            raise ValueError("Lệnh trống")
+        info = self.client.publish(self.cmd_topic, msg, qos=1, retain=False)
+        if info.rc != mqtt.MQTT_ERR_SUCCESS:
+            raise RuntimeError(f"Gửi lệnh lỗi: {mqtt.error_string(info.rc)}")
+        log(f'[LENH] Da gui "{cmd_text}"')
+        return f'Đã gửi lệnh "{cmd_text}"'
+
+    def _on_connect(self, cli: mqtt.Client, _userdata, _flags, reason_code, _properties) -> None:
+        if reason_code.is_failure:
+            log(f"[MQTT] Ket noi that bai ({reason_code}), thu lai sau 5s")
+            return
+        self.connection(True)
+        self._names_wake.set()
+        log(f"[MQTT] Da ket noi, nghe {', '.join(self.topics)}")
+        for t in self.topics:
+            rc, _ = cli.subscribe(t, qos=1)
+            if rc != mqtt.MQTT_ERR_SUCCESS:
+                log(f"[MQTT] Loi subscribe {t}: {mqtt.error_string(rc)}")
+
+    def _on_disconnect(self, _cli: mqtt.Client, _userdata, _flags, reason_code, _properties) -> None:
+        self.connection(False)
+        if reason_code != 0 and not self._stop.is_set():
+            log(f"[MQTT] Mat ket noi ({reason_code}), thu lai sau 5s")
+
+    def _on_message(self, _cli: mqtt.Client, _userdata, msg: mqtt.MQTTMessage) -> None:
+        self._msg_queue.put((time.monotonic(), msg))
+
+    def _msg_worker(self) -> None:
+        online: dict[str, bool] = {}
+        while not self._stop.is_set():
+            try:
+                received, p = self._msg_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                if p.topic.endswith("/cmd_result"):
+                    res = self.remote.on_result(self.store, p.payload)
+                    if res is not None:
+                        with self._mu:
+                            self._last_cmd_result = res
+                elif p.topic.endswith("/status"):
+                    accepted = self.remote.on_status(self.store, p.payload)
+                    self.observe_status(p.topic, p.payload, p.retain, received, accepted)
+                elif p.topic.endswith("/online"):
+                    self.observe_online(p.topic, p.payload, p.retain, received)
+                    up = p.payload == b"1"
+                    if online.get(p.topic) != up:
+                        online[p.topic] = up
+                        state_str = "ESP32 DA KET NOI" if up else "ESP32 MAT KET NOI"
+                        retain_str = " (trang thai broker luu tu truoc)" if p.retain else ""
+                        log(f"[ONLINE] {p.topic}: {state_str}{retain_str}")
+                else:
+                    handle(self.aes, self.store, p.payload)
+            except sqlite3.Error as exc:
+                log(f"[EDGE] Loi SQLite ({exc}), khong ACK -> broker gui lai")
+            except Exception as exc:
+                log(f"[EDGE] Loi xu ly ban tin ({exc}), khong ACK")
+            else:
+                if p.qos >= 1:
+                    rc = self.client.ack(p.mid, p.qos)
+                    if rc != mqtt.MQTT_ERR_SUCCESS:
+                        log(f"[MQTT] Loi ACK: {mqtt.error_string(rc)}")
+
+    def _mqtt_worker(self) -> None:
+        host = self.mqtt_cfg.get("host", "")
+        port = int(self.mqtt_cfg.get("port", 8883))
+        while not self._stop.is_set():
+            try:
+                self.client.connect(host, port, keepalive=60)
+                break
+            except Exception as exc:
+                log(f"[MQTT] Mat ket noi ({exc}), thu lai sau 5s")
+                if self._stop.wait(5.0):
+                    return
+        if not self._stop.is_set():
+            self.client.loop_forever(retry_first_connection=True)
+
+    def start(self) -> None:
+        threading.Thread(target=self._msg_worker, daemon=True).start()
+        threading.Thread(
+            target=names.worker,
+            args=(self.store, self.client, self.aes_down, self.device, self.names_topic),
+            kwargs={"wake": self._names_wake, "stop_event": self._stop},
+            daemon=True,
+        ).start()
+        threading.Thread(target=self._mqtt_worker, daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._names_wake.set()
+        try:
+            self.client.disconnect()
+        except Exception:
+            pass
+        self.store.close()
+
+
+def _show_startup_error(msg: str, cli: bool) -> None:
+    if not cli:
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("LockScope - Lỗi cấu hình", msg)
+            root.destroy()
+            return
+        except Exception:
+            pass
+    if sys.stderr is not None:
+        print(msg, file=sys.stderr)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Door Edge")
-    parser.add_argument("config", nargs="?", type=Path, default=Path("config.ini"))
-    parser.add_argument("--dashboard", action="store_true", help="Start a read-only local dashboard")
-    parser.add_argument("--port", type=int, default=8765, help="Dashboard HTTP port")
+    frozen = getattr(sys, "frozen", False)
+    default_cfg = Path(sys.executable).resolve().parent / "config.ini" if frozen else Path("config.ini")
+    parser = argparse.ArgumentParser(description="LockScope Door Edge")
+    parser.add_argument("config", nargs="?", type=Path, default=default_cfg)
+    parser.add_argument("--cli", action="store_true", help="Run headless in terminal without GUI")
     args = parser.parse_args()
+
     cfg_path = args.config
     cfg = configparser.ConfigParser(interpolation=None)
     try:
         with cfg_path.open("r", encoding="utf-8") as f:
             cfg.read_file(f)
     except OSError as exc:
-        print(
-            f"Khong doc duoc {cfg_path} ({exc}): chep config.example.ini thanh config.ini roi dien thong tin",
-            file=sys.stderr,
+        _show_startup_error(
+            f"Không đọc được {cfg_path} ({exc}).\nHãy chép config.example.ini thành config.ini rồi điền thông tin.",
+            args.cli,
         )
         return 1
 
@@ -225,164 +557,61 @@ def main() -> int:
     key_path = base_dir / get("aes", "key_file")
     try:
         key_text = key_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        print(f"Khong doc duoc {key_path}: {exc}", file=sys.stderr)
-        return 1
-
-    try:
         aes = AESGCM(parse_key(key_text, "COMM_AES_KEY"))
         aes_down = AESGCM(parse_key(key_text, "COMM_AES_KEY_DOWN"))
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        _show_startup_error(f"Lỗi khóa AES ({key_path}): {exc}", args.cli)
         return 1
 
     db_name = get("edge", "db") or "events.db"
     store = Store(str(base_dir / db_name))
-
-    url = get("sheet", "url")
-    sheet_key = get("sheet", "key")
-    if not url:
-        log("[SHEET] Chua dien url -> chi luu SQLite, khong co bang ten")
-    else:
-        try:
-            batch = int(get("sheet", "batch") or "10")
-        except ValueError:
-            batch = 10
-        batch = max(1, min(25, batch))
-        threading.Thread(
-            target=sheet_worker,
-            args=(store, url, sheet_key, batch),
-            daemon=True,
-        ).start()
-
     topic = get("mqtt", "topic") or "door/+/event"
-    host = get("mqtt", "host")
     try:
         port = int(get("mqtt", "port") or "8883")
     except ValueError:
         port = 8883
-    client_id = get("mqtt", "client_id")
-
-    client = mqtt.Client(
-        callback_api_version=CallbackAPIVersion.VERSION2,
-        client_id=client_id,
-        clean_session=False,
-        protocol=mqtt.MQTTv311,
-        manual_ack=True,
-    )
-    client.username_pw_set(get("mqtt", "user"), get("mqtt", "password"))
-    client.tls_set()
-    client.reconnect_delay_set(min_delay=5, max_delay=5)
-
     try:
         device = int(get("names", "device") or "1")
     except ValueError:
         device = 1
-    remote = Remote(aes, aes_down, device)
-    view = None
-    server = None
-    if args.dashboard:
-        try:
-            view = Dashboard(device, base_dir / db_name)
-            server = serve(view, args.port)
-        except (OSError, OverflowError) as exc:
-            log(f"[DASHBOARD] Khong mo duoc cong ({exc}), Edge van chay")
-            view = None
 
-    cmd_topic = f"door/{device:02d}/cmd"
-    threading.Thread(target=remote.console, args=(store, client, cmd_topic), daemon=True).start()
+    ota_base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+    service = EdgeService(
+        store=store,
+        aes=aes,
+        aes_down=aes_down,
+        device=device,
+        mqtt_cfg={
+            "host": get("mqtt", "host"),
+            "port": port,
+            "user": get("mqtt", "user"),
+            "password": get("mqtt", "password"),
+            "client_id": get("mqtt", "client_id") or f"door-edge-{device:02d}",
+        },
+        topic=topic,
+        names_topic=get("names", "topic") or f"door/{device:02d}/users",
+        ota_cfg={
+            "host": get("ota", "host"),
+            "user": get("ota", "user") or "admin",
+            "password": get("ota", "password"),
+            "key_file": get("ota", "key_file"),
+            "bin_file": get("ota", "bin_file"),
+            "base_dir": str(ota_base),
+        },
+    )
 
-    topics = [topic, "door/+/cmd_result", "door/+/status", "door/+/online"]
-    if url:
-        names_topic = get("names", "topic") or "door/01/users"
-        try:
-            period_sec = max(1, int(get("names", "period") or "30"))
-        except ValueError:
-            period_sec = 30
-        threading.Thread(
-            target=names.worker,
-            args=(store, client, aes_down, device, names_topic, url, sheet_key, float(period_sec)),
-            kwargs={"on_names": view.update_names if view else None},
-            daemon=True,
-        ).start()
-
-    msg_queue: queue.Queue[tuple[float, mqtt.MQTTMessage]] = queue.Queue()
-
-    def msg_worker() -> None:
-        online: dict[str, bool] = {}
-        while True:
-            received, p = msg_queue.get()
-            try:
-                if p.topic.endswith("/cmd_result"):
-                    remote.on_result(store, p.payload)
-                elif p.topic.endswith("/status"):
-                    accepted = remote.on_status(store, p.payload)
-                    if view:
-                        view.observe(p.topic, p.payload, p.retain, received, accepted)
-                elif p.topic.endswith("/online"):
-                    if view:
-                        view.observe(p.topic, p.payload, p.retain, received)
-                    up = p.payload == b"1"
-                    if online.get(p.topic) != up:
-                        online[p.topic] = up
-                        state_str = "ESP32 DA KET NOI" if up else "ESP32 MAT KET NOI"
-                        retain_str = " (trang thai broker luu tu truoc)" if p.retain else ""
-                        log(f"[ONLINE] {p.topic}: {state_str}{retain_str}")
-                else:
-                    handle(aes, store, p.payload)
-            except sqlite3.Error as exc:
-                log(f"[EDGE] Loi SQLite ({exc}), khong ACK -> broker gui lai")
-            except Exception as exc:
-                log(f"[EDGE] Loi xu ly ban tin ({exc}), khong ACK")
-            else:
-                if p.qos >= 1:
-                    rc = client.ack(p.mid, p.qos)
-                    if rc != mqtt.MQTT_ERR_SUCCESS:
-                        log(f"[MQTT] Loi ACK: {mqtt.error_string(rc)}")
-
-    threading.Thread(target=msg_worker, daemon=True).start()
-
-    def on_connect(cli: mqtt.Client, _userdata, _flags, reason_code, _properties) -> None:
-        if reason_code.is_failure:
-            log(f"[MQTT] Ket noi that bai ({reason_code}), thu lai sau 5s")
-            return
-        if view:
-            view.connection(True)
-        log(f"[MQTT] Da ket noi, nghe {', '.join(topics)}")
-        for t in topics:
-            rc, _ = cli.subscribe(t, qos=1)
-            if rc != mqtt.MQTT_ERR_SUCCESS:
-                log(f"[MQTT] Loi subscribe {t}: {mqtt.error_string(rc)}")
-
-    def on_disconnect(_cli: mqtt.Client, _userdata, _flags, reason_code, _properties) -> None:
-        if view:
-            view.connection(False)
-        if reason_code != 0:
-            log(f"[MQTT] Mat ket noi ({reason_code}), thu lai sau 5s")
-
-    def on_message(_cli: mqtt.Client, _userdata, msg: mqtt.MQTTMessage) -> None:
-        msg_queue.put((time.monotonic(), msg))
-
-    client.on_connect = on_connect
-    client.on_disconnect = on_disconnect
-    client.on_message = on_message
-
+    service.start()
     try:
-        while True:
-            try:
-                client.connect(host, port, keepalive=60)
-                break
-            except Exception as exc:
-                log(f"[MQTT] Mat ket noi ({exc}), thu lai sau 5s")
-                time.sleep(5)
-        client.loop_forever(retry_first_connection=True)
+        if args.cli:
+            service.remote.console(store, service.client, service.cmd_topic)
+        else:
+            import app
+
+            app.run_app(service)
     except KeyboardInterrupt:
         pass
     finally:
-        if server:
-            server.shutdown()
-            server.server_close()
-        store.close()
+        service.stop()
     return 0
 
 

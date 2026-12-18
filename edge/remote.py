@@ -80,7 +80,7 @@ class Remote:
         with self._lock:
             self._boot = boot if self._boot is None else max(self._boot, boot)
 
-    def on_result(self, store: Store, msg: bytes) -> None:
+    def on_result(self, store: Store, msg: bytes) -> str | None:
         try:
             device, boot, counter_iv, plain = open_up(self.aes_up, FRAME_CMD_RESULT, msg)
             try:
@@ -91,17 +91,17 @@ class Remote:
                 raise ValueError("header khac noi dung da ma hoa")
         except ValueError as exc:
             log(f"[LENH] BO ket qua hong / gia mao: {exc}")
-            return
+            return None
 
         if device != self.device:
-            return
+            return None
 
         ord_val = store.check_seq("res", device, boot, counter_iv)
         if ord_val == 0:
-            return
+            return None
         if ord_val < 0:
             log(f"[LENH] BO ket qua cu (boot {boot}, so {counter_iv}): phat lai")
-            return
+            return None
 
         self.see_boot(boot)
         with self._lock:
@@ -113,10 +113,12 @@ class Remote:
             cmd_name = CMD_NAMES[k] if 0 <= k < len(CMD_NAMES) else "?"
             what = cmd_name if k == 1 else f"{cmd_name} ID {u}"
         status_txt = STATUS_TEXT[r.status] if 0 <= r.status < len(STATUS_TEXT) else "?"
-        log(f"[LENH] #{r.counter} ({what.rstrip()}) -> {status_txt}")
+        summary = f"#{r.counter} ({what.rstrip()}) -> {status_txt}"
+        log(f"[LENH] {summary}")
         if r.status == STATUS_REPLAY:
             store.add_warning(r.device)
-            log("[LENH] Da ghi canh bao PHAT LAI len Sheet")
+            log("[LENH] Da ghi canh bao PHAT LAI vao SQLite")
+        return summary
 
     def on_status(self, store: Store, msg: bytes) -> DoorStatus | None:
         try:

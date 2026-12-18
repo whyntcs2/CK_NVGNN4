@@ -14,7 +14,8 @@ try {
     $files = Get-ChildItem -Path $root -Recurse -File -Force | Where-Object {
         $rel = $_.FullName.Substring($root.Length).TrimStart('\', '/')
         if ($rel -match '(^|[\\/])(\.git|\.pio|\.vscode|__pycache__|\.venv)([\\/]|$)') { return $false }
-        if ($rel -like '*.pyc') { return $false }
+        if ($rel -match '^edge[\\/](build|dist)([\\/]|$)') { return $false }
+        if ($rel -like '*.pyc' -or $rel -like '*.exe' -or $rel -like '*.spec') { return $false }
         if ($rel -match '^[^\\/]+\.zip$') { return $false }
         if ($rel -like 'STM32\keys\*.key' -or $rel -like 'STM32/keys/*.key') { return $false }
         if ($rel -ieq 'STM32\include\comm_key.h' -or $rel -ieq 'STM32/include/comm_key.h') { return $false }
