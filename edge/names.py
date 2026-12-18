@@ -1,5 +1,6 @@
 """Google Sheet user-name sync over encrypted retained MQTT topics."""
 
+from collections.abc import Callable
 import struct
 import time
 
@@ -84,6 +85,7 @@ def worker(
     url: str,
     key: str,
     period_sec: float,
+    on_names: Callable[[list[tuple[int, str]]], None] | None = None,
 ) -> None:
     info = client.publish(topic, b"", qos=1, retain=True)
     if info.rc != mqtt.MQTT_ERR_SUCCESS:
@@ -101,6 +103,11 @@ def worker(
                 rows = fetch(url, key)
             except Exception as exc:
                 log(f"[TEN] Lay bang ten loi ({exc})")
+                if on_names:
+                    on_names([])
+            else:
+                if on_names:
+                    on_names(rows)
 
         try:
             boot = store.latest_boot(device)

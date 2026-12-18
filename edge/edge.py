@@ -1,5 +1,6 @@
 """Door-edge daemon: MQTT (TLS) -> AES-128-GCM -> Protobuf -> SQLite + Google Sheet."""
 
+import argparse
 import configparser
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import paho.mqtt.client as mqtt
 from paho.mqtt.enums import CallbackAPIVersion
 
+from dashboard import Dashboard, serve
 import names
 from proto import AccessEvent, ProtoError
 from remote import Remote
@@ -199,7 +201,12 @@ def sheet_worker(store: Store, url: str, key: str, batch: int) -> None:
 
 
 def main() -> int:
-    cfg_path = Path(sys.argv[1] if len(sys.argv) > 1 else "config.ini")
+    parser = argparse.ArgumentParser(description="Door Edge")
+    parser.add_argument("config", nargs="?", type=Path, default=Path("config.ini"))
+    parser.add_argument("--dashboard", action="store_true", help="Start a read-only local dashboard")
+    parser.add_argument("--port", type=int, default=8765, help="Dashboard HTTP port")
+    args = parser.parse_args()
+    cfg_path = args.config
     cfg = configparser.ConfigParser(interpolation=None)
     try:
         with cfg_path.open("r", encoding="utf-8") as f:
@@ -272,6 +279,15 @@ def main() -> int:
     except ValueError:
         device = 1
     remote = Remote(aes, aes_down, device)
+    view = None
+    server = None
+    if args.dashboard:
+        try:
+            view = Dashboard(device, base_dir / db_name)
+            server = serve(view, args.port)
+        except (OSError, OverflowError) as exc:
+            log(f"[DASHBOARD] Khong mo duoc cong ({exc}), Edge van chay")
+            view = None
 
     cmd_topic = f"door/{device:02d}/cmd"
     threading.Thread(target=remote.console, args=(store, client, cmd_topic), daemon=True).start()
@@ -286,21 +302,26 @@ def main() -> int:
         threading.Thread(
             target=names.worker,
             args=(store, client, aes_down, device, names_topic, url, sheet_key, float(period_sec)),
+            kwargs={"on_names": view.update_names if view else None},
             daemon=True,
         ).start()
 
-    msg_queue: queue.Queue[mqtt.MQTTMessage] = queue.Queue()
+    msg_queue: queue.Queue[tuple[float, mqtt.MQTTMessage]] = queue.Queue()
 
     def msg_worker() -> None:
         online: dict[str, bool] = {}
         while True:
-            p = msg_queue.get()
+            received, p = msg_queue.get()
             try:
                 if p.topic.endswith("/cmd_result"):
                     remote.on_result(store, p.payload)
                 elif p.topic.endswith("/status"):
-                    remote.on_status(store, p.payload)
+                    accepted = remote.on_status(store, p.payload)
+                    if view:
+                        view.observe(p.topic, p.payload, p.retain, received, accepted)
                 elif p.topic.endswith("/online"):
+                    if view:
+                        view.observe(p.topic, p.payload, p.retain, received)
                     up = p.payload == b"1"
                     if online.get(p.topic) != up:
                         online[p.topic] = up
@@ -325,6 +346,8 @@ def main() -> int:
         if reason_code.is_failure:
             log(f"[MQTT] Ket noi that bai ({reason_code}), thu lai sau 5s")
             return
+        if view:
+            view.connection(True)
         log(f"[MQTT] Da ket noi, nghe {', '.join(topics)}")
         for t in topics:
             rc, _ = cli.subscribe(t, qos=1)
@@ -332,11 +355,13 @@ def main() -> int:
                 log(f"[MQTT] Loi subscribe {t}: {mqtt.error_string(rc)}")
 
     def on_disconnect(_cli: mqtt.Client, _userdata, _flags, reason_code, _properties) -> None:
+        if view:
+            view.connection(False)
         if reason_code != 0:
             log(f"[MQTT] Mat ket noi ({reason_code}), thu lai sau 5s")
 
     def on_message(_cli: mqtt.Client, _userdata, msg: mqtt.MQTTMessage) -> None:
-        msg_queue.put(msg)
+        msg_queue.put((time.monotonic(), msg))
 
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
@@ -354,6 +379,9 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if server:
+            server.shutdown()
+            server.server_close()
         store.close()
     return 0
 
