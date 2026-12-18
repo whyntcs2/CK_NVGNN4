@@ -1,0 +1,56 @@
+syntax = "proto3";
+package door;
+
+enum Method     { METHOD_UNKNOWN = 0; METHOD_FINGER = 1; METHOD_PIN = 2; METHOD_SYSTEM = 3; }
+enum Result     { RESULT_FAIL = 0; RESULT_OK = 1; RESULT_WARN = 2; }
+enum DoorAction { DOOR_CLOSE = 0; DOOR_OPEN = 1; DOOR_UNKNOWN = 2; }
+
+message AccessEvent {
+  uint32 device        = 1;
+  uint32 boot_id       = 2;
+  uint32 counter       = 3;
+  uint32 epoch         = 4;
+  bool   time_valid    = 5;
+  optional uint32 user = 6;
+  Method method        = 7;
+  Result result        = 8;
+  DoorAction door      = 9;
+  uint32 reason        = 10;
+}
+
+enum LockState { LOCK_NORMAL = 0; LOCK_LOCKED = 1; LOCK_OTA = 2; }
+
+message DoorStatus {
+  uint32 device            = 1;
+  LockState lock           = 2;
+  uint32 lock_seconds_left = 3;
+  bool door_open           = 4;
+  bool sensor_ok           = 5;
+  uint32 fingerprints      = 6;
+  uint32 firmware          = 7;
+}
+
+enum CommandType { CMD_NONE = 0; CMD_OPEN_DOOR = 1; CMD_DELETE_USER = 2; CMD_DELETE_FINGER = 3; }
+
+message Command {
+  uint32 device    = 1;
+  uint32 boot_id   = 2;
+  uint32 counter   = 3;
+  CommandType type = 4;
+  uint32 user      = 5;
+}
+
+enum CommandStatus {
+  CMD_DONE = 0; CMD_REJECT_LOCKED = 1; CMD_REJECT_REPLAY = 2; CMD_REJECT_INVALID = 3; CMD_FAILED = 4;
+}
+
+message CommandResult {
+  uint32 device        = 1;
+  uint32 counter       = 2;
+  CommandStatus status = 3;
+}
+
+message UserName {
+  uint32 id   = 1;
+  string name = 2;
+}

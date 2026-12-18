@@ -1,0 +1,2 @@
+# Tuy chon nanopb: moi truong co kich thuoc toi da -> struct C co dinh, khong can malloc.
+door.UserName.name  max_size:22   # 21 ky tu + NUL (= COMM_NAME_MAX + 1)
