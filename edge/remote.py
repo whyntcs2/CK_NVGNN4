@@ -118,7 +118,7 @@ class Remote:
             store.add_warning(r.device)
             log("[LENH] Da ghi canh bao PHAT LAI len Sheet")
 
-    def on_status(self, store: Store, msg: bytes) -> None:
+    def on_status(self, store: Store, msg: bytes) -> DoorStatus | None:
         try:
             device, boot, counter, plain = open_up(self.aes_up, FRAME_LOCK_STATUS, msg)
         except ValueError as exc:
@@ -151,6 +151,7 @@ class Remote:
         self.see_boot(boot)
         if changed:
             log(line)
+        return s
 
     def _get_boot(self, store: Store) -> int | None:
         try:
