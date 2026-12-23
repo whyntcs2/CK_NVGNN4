@@ -1,3 +1,17 @@
+/**
+  ******************************************************************************
+  * @file    ota.cpp
+  * @brief   Trang web nạp firmware STM32 qua WiFi.
+  *          Trình tự: tải gói .sfw, kiểm tra chữ ký và version, giải nén, kiểm tra SHA-256,
+  *          xin phép STM32 rồi nạp qua bootloader.
+  *          Bố cục gói .sfw (số nhiều byte theo thứ tự little-endian):
+  *            "DLFW" (4) | định dạng (1) | window (1) | lookahead (1) | dư (1) | version (4)
+  *            | kích thước gốc (4) | kích thước nén (4) | SHA-256 của bản gốc (32)
+  *            | chữ ký ECDSA P-256 (64) | firmware nén heatshrink
+  ******************************************************************************
+  */
+
+/* Includes ------------------------------------------------------------------*/
 #include <Arduino.h>
 #include <WebServer.h>
 #include <LittleFS.h>
@@ -17,37 +31,40 @@ extern "C" {
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/sha256.h"
 
-#define OTA_TASK_STACK      4096U
-#define OTA_SCREEN_HOLD_MS  15000UL
-#define MSG_MAX             160U
-#define PKG_SIGNED          52U
-#define PKG_HDR             (PKG_SIGNED + 64U)
-#define PKG_MAX             (PKG_HDR + STM_APP_BYTES * 9UL / 8UL + 64UL)
-#define OTA_PKG_FILE        "/ota.sfw"
-#define OTA_BIN_FILE        "/ota.bin"
+/* Private define ------------------------------------------------------------*/
+#define OTA_TASK_STACK      4096U                                        /*!< Đơn vị byte */
+#define OTA_SCREEN_HOLD_MS  15000UL                                      /*!< Thời gian giữ kết quả nạp trên OLED */
+#define MSG_MAX             160U                                         /*!< Độ dài thông báo hiện trên trang web */
+#define PKG_SIGNED          52U                                          /*!< Số byte đầu gói được ký */
+#define PKG_HDR             (PKG_SIGNED + 64U)                           /*!< Phần đầu gói gồm cả chữ ký */
+#define PKG_MAX             (PKG_HDR + STM_APP_BYTES * 9UL / 8UL + 64UL) /*!< Dữ liệu khó nén có thể to thêm 1/8 */
+#define OTA_PKG_FILE        "/ota.sfw"                                   /*!< Gói vừa tải lên */
+#define OTA_BIN_FILE        "/ota.bin"                                   /*!< Firmware sau khi giải nén */
 
-static WebServer         xServer(80);
-static Preferences       xPrefs;
-static SemaphoreHandle_t xOtaMux = NULL;
+/* Private variables ---------------------------------------------------------*/
+static WebServer         xServer(80);    /*!< Web server cổng 80 */
+static Preferences       xPrefs;         /*!< Bộ nhớ NVS lưu version tối thiểu */
+static SemaphoreHandle_t xOtaMux = NULL; /*!< Bảo vệ cStage, cMsg và tiến độ */
 
-static volatile uint8_t  ucState = OTA_ST_IDLE;
-static volatile uint8_t  ucPercent = 0;
-static char              cStage[24] = "";
-static char              cMsg[MSG_MAX] = "San sang";
+static volatile uint8_t  ucState = OTA_ST_IDLE;      /*!< Trạng thái phiên nạp OTA_ST_xxx */
+static volatile uint8_t  ucPercent = 0;              /*!< Phần trăm hoàn thành */
+static char              cStage[24] = "";            /*!< Tên bước, hiện trên OLED */
+static char              cMsg[MSG_MAX] = "San sang"; /*!< Thông báo, hiện trên trang web */
 
-static File              xPkgFile;
-static uint32_t          ulPkgLen = 0;
-static uint32_t          ulImageLen = 0;
-static uint32_t          ulMinVer = 0;
-static uint32_t          ulPendingVer = 0;
-static uint32_t          ulSigUs = 0;
-static volatile uint32_t ulFlashMs = 0;
-static uint8_t           ucUploadErr = 0;
-static uint16_t          usOtaSeq = 0;
-static uint32_t          ulStateSince = 0;
-static volatile int      iFlashResult = BOOT_OK;
-static volatile uint8_t  ucFlashEnded = 0;
+static File              xPkgFile;               /*!< File đang nhận */
+static uint32_t          ulPkgLen = 0;           /*!< Số byte gói đã nhận */
+static uint32_t          ulImageLen = 0;         /*!< Kích thước firmware sau khi đệm */
+static uint32_t          ulMinVer = 0;           /*!< Version tối thiểu được nạp, chống hạ cấp */
+static uint32_t          ulPendingVer = 0;       /*!< Version đang nạp */
+static uint32_t          ulSigUs = 0;            /*!< Thời gian kiểm tra chữ ký (us) */
+static volatile uint32_t ulFlashMs = 0;          /*!< Thời gian nạp (ms) */
+static uint8_t           ucUploadErr = 0;        /*!< 0: tốt, 1: bận, 2: thiếu bộ nhớ, 3: quá lớn, 4: bị ngắt */
+static uint16_t          usOtaSeq = 0;           /*!< Số thứ tự khung OTA_PREPARE */
+static uint32_t          ulStateSince = 0;       /*!< Lúc bắt đầu trạng thái hiện tại */
+static volatile int      iFlashResult = BOOT_OK; /*!< Kết quả nạp do task ghi */
+static volatile uint8_t  ucFlashEnded = 0;       /*!< 1: task nạp đã xong, chờ ota_poll() xử lý */
 
+/* Private function prototypes -----------------------------------------------*/
 static void prvPage(void);
 static void prvStatus(void);
 static void prvUploadDone(void);
@@ -64,6 +81,8 @@ static void prvProgress(uint8_t ucPct, const char *pcStage);
 static void prvSetState(uint8_t ucNew, const char *pcStage, const char *pcMsg);
 static void prvFreeImage(void);
 
+/* Web page ------------------------------------------------------------------*/
+/* Trang web nạp firmware, gọi /api/firmware để tải lên và /api/status để xem tiến độ */
 static const char cPageHtml[] =
 "<!DOCTYPE html><html lang='vi'><head><meta charset='utf-8'>"
 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -104,13 +123,19 @@ static const char cPageHtml[] =
 "if(s.st==1||s.st==2){busy=1;poll();}});"
 "</script></body></html>";
 
+/* Exported functions --------------------------------------------------------*/
+/**
+  * @brief  Khởi động web server và đọc version tối thiểu đã lưu.
+  * @param  None
+  * @retval None
+  */
 void ota_init(void)
 {
     xOtaMux = xSemaphoreCreateMutex();
     if (xPrefs.begin("ota", false)) {
         ulMinVer = xPrefs.getULong("min_ver", 0U);
     }
-    LittleFS.remove(OTA_PKG_FILE);
+    LittleFS.remove(OTA_PKG_FILE); /* Xóa file còn sót của phiên trước */
     LittleFS.remove(OTA_BIN_FILE);
     xServer.on("/", HTTP_GET, prvPage);
     xServer.on("/api/status", HTTP_GET, prvStatus);
@@ -119,11 +144,23 @@ void ota_init(void)
     Serial.printf("[OTA] Web server cong 80 da bat (min_ver v%lu)\n", (unsigned long)ulMinVer);
 }
 
+/**
+  * @brief  Kiểm tra UART có đang dùng để nạp firmware không.
+  * @param  None
+  * @retval 1 nếu đang nạp, 0 nếu không.
+  */
 uint8_t ota_uart_busy(void)
 {
     return (ucState == OTA_ST_FLASHING) ? 1U : 0U;
 }
 
+/**
+  * @brief  Lấy nội dung cần hiện trên OLED của phiên nạp.
+  * @param  pcStageOut: bộ đệm nhận tên bước
+  * @param  uxCap: kích thước bộ đệm
+  * @param  pucPct: phần trăm hoàn thành.
+  * @retval 1 nếu cần hiện, 0 nếu không có phiên nạp nào.
+  */
 int ota_screen(char *pcStageOut, size_t uxCap, uint8_t *pucPct)
 {
     if (ucState == OTA_ST_IDLE) {
@@ -141,12 +178,18 @@ int ota_screen(char *pcStageOut, size_t uxCap, uint8_t *pucPct)
     return 1;
 }
 
+/**
+  * @brief  Phục vụ web server và chuyển trạng thái phiên nạp. Gọi trong loop().
+  * @param  None
+  * @retval None
+  */
 void ota_poll(void)
 {
     uint8_t  ucType;
     uint16_t usSeq;
     uint32_t ulLive = link_stm32_version();
 
+    /* STM32 đang chạy version mới hơn: nâng mức tối thiểu */
     if (ulLive > ulMinVer) {
         prvSaveMinVer(ulLive);
     }
@@ -154,6 +197,7 @@ void ota_poll(void)
 
     switch (ucState) {
     case OTA_ST_HANDSHAKE:
+        /* STM32 đồng ý thì nạp, từ chối hoặc không trả lời thì kết thúc phiên */
         if (link_take_ota_reply(&ucType, &usSeq) && usSeq == usOtaSeq) {
             if (ucType == COMM_OTA_READY) {
                 prvStartFlash();
@@ -171,6 +215,7 @@ void ota_poll(void)
         break;
 
     case OTA_ST_FLASHING:
+        /* Task nạp đã xong: xóa file, dùng lại UART và báo kết quả */
         if (ucFlashEnded) {
             ucFlashEnded = 0;
             prvFreeImage();
@@ -193,6 +238,12 @@ void ota_poll(void)
     }
 }
 
+/* Private functions ---------------------------------------------------------*/
+/**
+  * @brief  Kiểm tra tài khoản đăng nhập của yêu cầu HTTP hiện tại.
+  * @param  None
+  * @retval 1 nếu đúng, 0 nếu sai hoặc chưa đặt mật khẩu.
+  */
 static int prvAuth(void)
 {
     if (OTA_PASSWORD[0] == '\0') {
@@ -201,11 +252,21 @@ static int prvAuth(void)
     return xServer.authenticate(OTA_USER, OTA_PASSWORD) ? 1 : 0;
 }
 
+/**
+  * @brief  Yêu cầu trình duyệt hỏi tài khoản đăng nhập.
+  * @param  None
+  * @retval None
+  */
 static void prvReqAuth(void)
 {
     xServer.requestAuthentication(DIGEST_AUTH, "Door OTA", "Can dang nhap");
 }
 
+/**
+  * @brief  Nâng version tối thiểu và lưu vào NVS. Không bao giờ hạ xuống.
+  * @param  ulVer: version mới.
+  * @retval None
+  */
 static void prvSaveMinVer(uint32_t ulVer)
 {
     if (ulVer > ulMinVer) {
@@ -214,6 +275,11 @@ static void prvSaveMinVer(uint32_t ulVer)
     }
 }
 
+/**
+  * @brief  Trả trang web nạp firmware.
+  * @param  None
+  * @retval None
+  */
 static void prvPage(void)
 {
     if (!prvAuth()) {
@@ -223,6 +289,11 @@ static void prvPage(void)
     xServer.send(200, "text/html; charset=utf-8", cPageHtml);
 }
 
+/**
+  * @brief  Trả trạng thái hiện tại dạng JSON (GET /api/status).
+  * @param  None
+  * @retval None
+  */
 static void prvStatus(void)
 {
     static char cJson[MSG_MAX + 192];
@@ -242,6 +313,7 @@ static void prvStatus(void)
     cCopy[sizeof(cCopy) - 1U] = '\0';
     if (xOtaMux != NULL) { xSemaphoreGive(xOtaMux); }
 
+    /* Thay dấu nháy và gạch chéo để không làm hỏng chuỗi JSON */
     for (i = 0; i < sizeof(cSafe) - 1U && cCopy[i] != '\0'; i++) {
         cSafe[i] = (cCopy[i] == '"' || cCopy[i] == '\\') ? '\'' : cCopy[i];
     }
@@ -257,6 +329,12 @@ static void prvStatus(void)
     xServer.send(200, "application/json", cJson);
 }
 
+/**
+  * @brief  Nhận từng phần của gói .sfw và ghi vào LittleFS.
+  * @note   Web server gọi hàm này nhiều lần cho 1 lần tải lên, prvUploadDone() được gọi sau cùng.
+  * @param  None
+  * @retval None
+  */
 static void prvUploadChunk(void)
 {
     HTTPUpload &xUp = xServer.upload();
@@ -264,6 +342,7 @@ static void prvUploadChunk(void)
     if (xUp.status == UPLOAD_FILE_START) {
         ucUploadErr = 0;
         ulPkgLen    = 0;
+        /* Từ chối trước khi ghi: chưa đăng nhập hoặc đang có phiên nạp khác */
         if (!prvAuth() || ucState == OTA_ST_HANDSHAKE || ucState == OTA_ST_FLASHING) {
             ucUploadErr = 1;
             return;
@@ -280,6 +359,7 @@ static void prvUploadChunk(void)
         }
         Serial.printf("[OTA] Nhan file %s\n", xUp.filename.c_str());
     } else if (xUp.status == UPLOAD_FILE_WRITE) {
+        /* Đã có lỗi thì bỏ qua phần còn lại, prvUploadDone() sẽ báo */
         if (ucUploadErr == 0U) {
             if (ulPkgLen + xUp.currentSize > PKG_MAX) {
                 ucUploadErr = 3;
@@ -304,6 +384,11 @@ static void prvUploadChunk(void)
     }
 }
 
+/**
+  * @brief  Kiểm tra gói đã nhận và bắt đầu phiên nạp (POST /api/firmware).
+  * @param  None
+  * @retval None
+  */
 static void prvUploadDone(void)
 {
     char     cWhy[128];
@@ -334,6 +419,7 @@ static void prvUploadDone(void)
                      (ucErr == 4U) ? "Tải lên bị ngắt" : "Chưa nhận được gói .sfw");
         return;
     }
+    /* Gói phải đúng chữ ký và nội dung phải là firmware STM32F103 */
     if (!prvOpenPackage(ucVec, &ulCrc, cWhy, sizeof(cWhy)) ||
         !prvCheckImage(ucVec, ulImageLen, cWhy, sizeof(cWhy))) {
         prvFreeImage();
@@ -342,6 +428,7 @@ static void prvUploadDone(void)
     }
     Serial.printf("[OTA] File hop le: %lu byte, CRC32 %08lx\n", (unsigned long)ulImageLen, (unsigned long)ulCrc);
 
+    /* STM32 còn chạy thì phải xin phép; không trả lời thì chỉ nạp khi chọn cứu hộ */
     if (link_stm32_alive()) {
         usOtaSeq = link_send_ota_prepare(ulImageLen, ulCrc);
         prvSetState(OTA_ST_HANDSHAKE, "HOI STM32", "Dang hoi STM32 (dong cua, dung quet van tay)...");
@@ -357,6 +444,14 @@ static void prvUploadDone(void)
     xServer.send(200, "text/plain; charset=utf-8", "OK");
 }
 
+/**
+  * @brief  Kiểm tra gói .sfw và giải nén ra file /ota.bin.
+  * @param  ucVec: 8 byte đầu của firmware: giá trị stack và địa chỉ reset
+  * @param  pulCrcOut: CRC32 của firmware sau khi đệm
+  * @param  pcWhy: bộ đệm nhận lý do lỗi
+  * @param  uxCap: kích thước bộ đệm pcWhy.
+  * @retval 1 nếu gói hợp lệ, 0 nếu không.
+  */
 static int prvOpenPackage(uint8_t ucVec[8], uint32_t *pulCrcOut, char *pcWhy, size_t uxCap)
 {
     static heatshrink_decoder xHsd;
@@ -372,6 +467,7 @@ static int prvOpenPackage(uint8_t ucVec[8], uint32_t *pulCrcOut, char *pcWhy, si
     File     xInFile, xBinFile;
     mbedtls_sha256_context xSha;
 
+    /* Bước 1: kiểm tra định dạng và các kích thước */
     xInFile = LittleFS.open(OTA_PKG_FILE, "r");
     if (!xInFile || xInFile.read(ucHdr, PKG_HDR) != PKG_HDR || memcmp(ucHdr, "DLFW", 4) != 0) {
         if (xInFile) { xInFile.close(); }
@@ -388,6 +484,7 @@ static int prvOpenPackage(uint8_t ucVec[8], uint32_t *pulCrcOut, char *pcWhy, si
         return 0;
     }
 
+    /* Bước 2: kiểm tra chữ ký trước khi tin bất kỳ dữ liệu nào trong gói */
     ulSigUs = micros();
     iSigOk  = mbedtls_sha256(ucHdr, PKG_SIGNED, ucHash, 0) == 0 && prvVerifySig(ucHash, ucHdr + PKG_SIGNED);
     ulSigUs = micros() - ulSigUs;
@@ -398,6 +495,7 @@ static int prvOpenPackage(uint8_t ucVec[8], uint32_t *pulCrcOut, char *pcWhy, si
         return 0;
     }
 
+    /* Bước 3: không cho nạp version cũ hơn */
     ulFloor = link_stm32_version();
     if (ulMinVer > ulFloor) {
         ulFloor = ulMinVer;
@@ -414,6 +512,7 @@ static int prvOpenPackage(uint8_t ucVec[8], uint32_t *pulCrcOut, char *pcWhy, si
         return 0;
     }
 
+    /* Bước 4: giải nén từng phần, đồng thời tính SHA-256 và CRC32 */
     xBinFile = LittleFS.open(OTA_BIN_FILE, "w");
     if (!xBinFile) {
         xInFile.close();
@@ -428,6 +527,7 @@ static int prvOpenPackage(uint8_t ucVec[8], uint32_t *pulCrcOut, char *pcWhy, si
 
     while ((uxInLeft > 0U || uxBufOff < uxBufLen) && (int)ePoll >= 0 && uxOut <= ulRaw && iWriteOk) {
         size_t uxPrevOut = uxOut;
+        /* Đọc thêm dữ liệu nén khi đã dùng hết bộ đệm */
         if (uxBufOff == uxBufLen && uxInLeft > 0U) {
             size_t uxWant = (uxInLeft < sizeof(ucIn)) ? uxInLeft : sizeof(ucIn);
             uxBufLen = xInFile.read(ucIn, uxWant);
@@ -450,6 +550,7 @@ static int prvOpenPackage(uint8_t ucVec[8], uint32_t *pulCrcOut, char *pcWhy, si
             }
             ePoll = heatshrink_decoder_poll(&xHsd, ucOut, uxCapOut, &k);
             if (k > 0U) {
+                /* Giải nén ra nhiều hơn kích thước đã khai báo: gói sai */
                 if (uxOut + k > ulRaw) {
                     uxOut += k;
                     break;
@@ -469,6 +570,7 @@ static int prvOpenPackage(uint8_t ucVec[8], uint32_t *pulCrcOut, char *pcWhy, si
             }
         } while (ePoll == HSDR_POLL_MORE && uxOut <= ulRaw && iWriteOk);
 
+        /* Không tiến thêm được: dừng để tránh lặp vô hạn */
         if (k == 0U && uxOut == uxPrevOut && uxBufOff < uxBufLen) {
             iWriteOk = 0;
             break;
@@ -481,6 +583,7 @@ static int prvOpenPackage(uint8_t ucVec[8], uint32_t *pulCrcOut, char *pcWhy, si
     LittleFS.remove(OTA_PKG_FILE);
     ulPkgLen = 0;
 
+    /* Bước 5: kích thước và SHA-256 phải khớp với phần đầu đã được ký */
     if (!iWriteOk || uxInLeft != 0U || uxBufOff != uxBufLen || (int)ePoll < 0 || uxOut != ulRaw ||
         heatshrink_decoder_finish(&xHsd) != HSDR_FINISH_DONE ||
         !iShaOk || memcmp(ucHash, ucHdr + 20, 32) != 0) {
@@ -490,6 +593,7 @@ static int prvOpenPackage(uint8_t ucVec[8], uint32_t *pulCrcOut, char *pcWhy, si
     }
 
     ulImageLen = ulRaw;
+    /* Bước 6: đệm 0xFF cho đủ bội số của 4 theo yêu cầu của bootloader */
     while ((ulImageLen & 3U) != 0U) {
         uint8_t ucPad = 0xFFU;
         if (xBinFile.write(&ucPad, 1) != 1) {
@@ -508,6 +612,12 @@ static int prvOpenPackage(uint8_t ucVec[8], uint32_t *pulCrcOut, char *pcWhy, si
     return 1;
 }
 
+/**
+  * @brief  Kiểm tra chữ ký ECDSA P-256 bằng khóa công khai FW_PUBKEY.
+  * @param  pucHash: SHA-256 của phần đầu gói
+  * @param  pucSig: chữ ký gồm R (32 byte) và S (32 byte).
+  * @retval 1 nếu chữ ký đúng, 0 nếu sai.
+  */
 static int prvVerifySig(const uint8_t *pucHash, const uint8_t *pucSig)
 {
     mbedtls_ecp_group xGrp;
@@ -531,6 +641,14 @@ static int prvVerifySig(const uint8_t *pucHash, const uint8_t *pucSig)
     return ok;
 }
 
+/**
+  * @brief  Kiểm tra firmware có phải của STM32F103 hay không.
+  * @param  ucVec: 8 byte đầu của firmware
+  * @param  ulLen: kích thước firmware
+  * @param  pcWhy: bộ đệm nhận lý do lỗi
+  * @param  uxCap: kích thước bộ đệm pcWhy.
+  * @retval 1 nếu hợp lệ, 0 nếu không.
+  */
 static int prvCheckImage(const uint8_t ucVec[8], uint32_t ulLen, char *pcWhy, size_t uxCap)
 {
     uint32_t ulSp, ulReset;
@@ -545,6 +663,7 @@ static int prvCheckImage(const uint8_t ucVec[8], uint32_t ulLen, char *pcWhy, si
     }
     ulSp    = (uint32_t)Comm_GetLe(ucVec, 4);
     ulReset = (uint32_t)Comm_GetLe(ucVec + 4, 4);
+    /* Stack phải nằm trong RAM 20 KB, địa chỉ reset nằm trong flash và là lệnh Thumb */
     if (ulSp < 0x20000000UL || ulSp > 0x20005000UL ||
         ulReset < 0x08000000UL || ulReset >= 0x08000000UL + STM_APP_BYTES || (ulReset & 1UL) == 0UL) {
         snprintf(pcWhy, uxCap, "Không phải firmware STM32F103 (SP %08lx, Reset %08lx)",
@@ -554,6 +673,11 @@ static int prvCheckImage(const uint8_t ucVec[8], uint32_t ulLen, char *pcWhy, si
     return 1;
 }
 
+/**
+  * @brief  Nhường UART cho bootloader và tạo task nạp.
+  * @param  None
+  * @retval None
+  */
 static void prvStartFlash(void)
 {
     link_suspend();
@@ -566,6 +690,12 @@ static void prvStartFlash(void)
     }
 }
 
+/**
+  * @brief  Task nạp firmware, tự xóa khi xong.
+  * @note   Chạy riêng để loop() vẫn phục vụ được trang web và màn hình.
+  * @param  pvParameters: không sử dụng.
+  * @retval None
+  */
 static void vTaskFlash(void *pvParameters)
 {
     uint32_t ulStart = millis();
@@ -577,6 +707,12 @@ static void vTaskFlash(void *pvParameters)
     vTaskDelete(NULL);
 }
 
+/**
+  * @brief  Cập nhật tiến độ, được boot_flash() gọi từ task nạp.
+  * @param  ucPct: phần trăm hoàn thành
+  * @param  pcStage: tên bước đang làm.
+  * @retval None
+  */
 static void prvProgress(uint8_t ucPct, const char *pcStage)
 {
     char cLocalMsg[MSG_MAX];
@@ -591,6 +727,13 @@ static void prvProgress(uint8_t ucPct, const char *pcStage)
     if (xOtaMux != NULL) { xSemaphoreGive(xOtaMux); }
 }
 
+/**
+  * @brief  Chuyển trạng thái phiên nạp và cập nhật thông báo.
+  * @param  ucNew: trạng thái mới OTA_ST_xxx
+  * @param  pcStage: tên bước hiện trên OLED
+  * @param  pcMsg: thông báo hiện trên trang web.
+  * @retval None
+  */
 static void prvSetState(uint8_t ucNew, const char *pcStage, const char *pcMsg)
 {
     char cLocalMsg[MSG_MAX];
@@ -613,6 +756,11 @@ static void prvSetState(uint8_t ucNew, const char *pcStage, const char *pcMsg)
     if (xOtaMux != NULL) { xSemaphoreGive(xOtaMux); }
 }
 
+/**
+  * @brief  Đóng và xóa các file tạm của phiên nạp.
+  * @param  None
+  * @retval None
+  */
 static void prvFreeImage(void)
 {
     if (xPkgFile) {

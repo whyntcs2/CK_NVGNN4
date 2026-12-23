@@ -1,3 +1,12 @@
+/**
+  ******************************************************************************
+  * @file    main.cpp
+  * @brief   Chương trình chính của ESP32-C3: cầu nối giữa STM32 (UART) và MQTT (WiFi),
+  *          kèm trang web nạp firmware cho STM32.
+  ******************************************************************************
+  */
+
+/* Includes ------------------------------------------------------------------*/
 #include <Arduino.h>
 #include "config.h"
 #include "net.h"
@@ -8,19 +17,28 @@
 #include "ota.h"
 #include "stm32_boot.h"
 
-static uint32_t ulLastStatus = 0;
-static uint32_t ulLastTime   = 0;
-static uint8_t  ucTimeSent   = 0;
-static uint32_t ulLastBeat   = 0;
-static CloudMsg   xMsg;
+/* Private variables ---------------------------------------------------------*/
+static uint32_t ulLastStatus = 0; /*!< Lần gửi trạng thái gần nhất */
+static uint32_t ulLastTime   = 0; /*!< Lần gửi giờ gần nhất */
+static uint8_t  ucTimeSent   = 0; /*!< 0: phải gửi giờ ngay */
+static uint32_t ulLastBeat   = 0; /*!< Lần in trạng thái ra Serial gần nhất */
+static CloudMsg   xMsg;           /*!< Bản tin đang chuyển tiếp */
 
-#define BEAT_PERIOD_MS  5000UL
+/* Private define ------------------------------------------------------------*/
+#define BEAT_PERIOD_MS  5000UL /*!< Chu kỳ in trạng thái ra Serial */
 
+/* Exported functions --------------------------------------------------------*/
+/**
+  * @brief  Khởi tạo hệ thống, chạy 1 lần sau khi bật nguồn.
+  * @param  None
+  * @retval None
+  */
 void setup(void)
 {
-    boot_init();
+    boot_init(); /* Phải gọi đầu tiên để BOOT0 = 0 và nhả chân reset của STM32 */
     Serial.begin(115200);
     display_init();
+    /* Chờ cổng USB tối đa 3 giây, không cắm máy tính vẫn chạy tiếp */
     while (!Serial && millis() < 3000UL) {
         delay(10);
     }
@@ -36,6 +54,11 @@ void setup(void)
     ota_init();
 }
 
+/**
+  * @brief  Vòng lặp chính: chuyển tiếp dữ liệu, gửi trạng thái và vẽ màn hình.
+  * @param  None
+  * @retval None
+  */
 void loop(void)
 {
     uint32_t ulNow = millis();
@@ -48,6 +71,7 @@ void loop(void)
     ota_poll();
     link_poll();
 
+    /* Đang nạp firmware: UART dành cho bootloader, không gửi khung nào */
     if (ota_uart_busy()) {
         ulLastStatus = ulNow;
     }
@@ -57,9 +81,11 @@ void loop(void)
         link_send_status(net_wifi_ok(), (cloud_state() == CLOUD_STATE_OK) ? 1 : 0, log_store_count());
     }
 
+    /* Gửi tên cho STM32, tối đa 4 tên mỗi vòng để không làm đầy bộ đệm nhận */
     if (link_stm32_alive() && !ota_uart_busy()) {
         uint8_t i;
 
+        /* STM32 vừa kết nối hoặc khởi động lại: gửi lại toàn bộ tên và giờ */
         if (link_take_need_users()) {
             cloud_resend_names();
             ucTimeSent = 0;
@@ -70,6 +96,7 @@ void loop(void)
         }
     }
 
+    /* Lệnh từ xa chỉ có giá trị tức thời: STM32 chưa sẵn sàng thì bỏ, không giữ lại */
     while (cloud_take_cmd(&xMsg)) {
         if (link_stm32_alive() && !ota_uart_busy()) {
             link_forward(&xMsg);
@@ -79,6 +106,7 @@ void loop(void)
         }
     }
 
+    /* Gửi giờ UTC cho STM32 */
     ulEpoch = net_epoch();
     if (ulEpoch != 0 && !ota_uart_busy() && (!ucTimeSent || ulNow - ulLastTime >= TIME_PERIOD_MS)) {
         ulLastTime = ulNow;
@@ -99,6 +127,7 @@ void loop(void)
                       (unsigned long)link_rx_frames());
     }
 
+    /* Đang có phiên nạp thì hiện tiến độ, không thì hiện màn hình trạng thái */
     if (ota_screen(cStage, sizeof(cStage), &ucPct)) {
         display_ota(cStage, ucPct);
     } else {

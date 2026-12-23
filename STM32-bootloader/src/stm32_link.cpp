@@ -1,3 +1,11 @@
+/**
+  ******************************************************************************
+  * @file    stm32_link.cpp
+  * @brief   Giao tiếp UART với STM32: nhận log, trả ACK, gửi trạng thái, giờ, tên và lệnh.
+  ******************************************************************************
+  */
+
+/* Includes ------------------------------------------------------------------*/
 #include <Arduino.h>
 #include "stm32_link.h"
 #include "comm_protocol.h"
@@ -6,28 +14,37 @@
 #include "config.h"
 #include "cloud.h"
 
-#define SEAL_HDR            12U
-#define SEAL_OVERHEAD       (SEAL_HDR + 16U)
+/* Private define ------------------------------------------------------------*/
+#define SEAL_HDR            12U              /*!< Header của payload mã hóa: device | boot | bộ đếm */
+#define SEAL_OVERHEAD       (SEAL_HDR + 16U) /*!< Cộng thêm tag 16 byte */
 
-static Comm_Parser xParser;
-static uint16_t    usTxSeq = 0;
-static uint32_t    ulLastRx = 0;
-static uint8_t     ucEverRx = 0;
-static uint32_t    ulRxBytes = 0;
-static uint32_t    ulRxFrames = 0;
-static uint8_t     ucNeedUsers = 0;
-static uint8_t     ucWasAlive = 0;
-static uint8_t     ucSuspended = 0;
-static uint8_t     ucHelloShown = 0;
-static uint32_t    ulStmVersion = 0;
-static uint32_t    ulLastBoot = 0;
-static uint8_t     ucOtaReplyType = 0;
-static uint16_t    usOtaReplySeq = 0;
+/* Private variables ---------------------------------------------------------*/
+static Comm_Parser xParser;            /*!< Bộ đệm tìm khung */
+static uint16_t    usTxSeq = 0;        /*!< Số thứ tự khung gửi đi */
+static uint32_t    ulLastRx = 0;       /*!< Lần nhận khung hợp lệ gần nhất */
+static uint8_t     ucEverRx = 0;       /*!< 1: đã từng nhận khung */
+static uint32_t    ulRxBytes = 0;      /*!< Tổng số byte đã nhận */
+static uint32_t    ulRxFrames = 0;     /*!< Tổng số khung hợp lệ đã nhận */
+static uint8_t     ucNeedUsers = 0;    /*!< 1: cần gửi lại bảng tên */
+static uint8_t     ucWasAlive = 0;     /*!< Trạng thái kết nối ở vòng trước */
+static uint8_t     ucSuspended = 0;    /*!< 1: UART đang dùng để nạp firmware */
+static uint8_t     ucHelloShown = 0;   /*!< 1: đã in version của STM32 */
+static uint32_t    ulStmVersion = 0;   /*!< Version firmware STM32, 0: chưa biết */
+static uint32_t    ulLastBoot = 0;     /*!< Boot ID của STM32, 0: chưa biết */
+static uint8_t     ucOtaReplyType = 0; /*!< Trả lời OTA chưa xử lý, 0: không có */
+static uint16_t    usOtaReplySeq = 0;  /*!< Số thứ tự của trả lời OTA */
 
+/* Private function prototypes -----------------------------------------------*/
 static void prvSend(uint8_t ucType, uint16_t usSeq, const uint8_t *pucPayload, uint16_t usLen);
 static void prvHandleFrame(const Comm_Frame *pxFrame);
 static void prvHandleLog(const Comm_Frame *pxFrame);
 
+/* Exported functions --------------------------------------------------------*/
+/**
+  * @brief  Khởi tạo UART1 nối với STM32.
+  * @param  None
+  * @retval None
+  */
 void link_init(void)
 {
     memset(&xParser, 0, sizeof(xParser));
@@ -37,6 +54,11 @@ void link_init(void)
                   STM_BAUD, STM_UART_TX_PIN, STM_UART_RX_PIN);
 }
 
+/**
+  * @brief  Đọc UART, xử lý các khung nhận được và theo dõi kết nối.
+  * @param  None
+  * @retval None
+  */
 void link_poll(void)
 {
     Comm_Frame xFrame;
@@ -55,17 +77,28 @@ void link_poll(void)
         }
     }
 
+    /* STM32 vừa kết nối lại: cần gửi lại bảng tên */
     if (link_stm32_alive() && !ucWasAlive) {
         ucNeedUsers = 1;
     }
     ucWasAlive = link_stm32_alive();
 }
 
+/**
+  * @brief  Ngừng dùng UART để nhường cho bootloader.
+  * @param  None
+  * @retval None
+  */
 void link_suspend(void)
 {
     ucSuspended = 1;
 }
 
+/**
+  * @brief  Dùng lại UART sau khi nạp firmware, coi như STM32 mới khởi động.
+  * @param  None
+  * @retval None
+  */
 void link_resume(void)
 {
     Serial1.end();
@@ -81,16 +114,32 @@ void link_resume(void)
     ucSuspended   = 0;
 }
 
+/**
+  * @brief  Lấy version firmware đang chạy trên STM32.
+  * @param  None
+  * @retval Version, 0 nếu chưa nhận được HELLO.
+  */
 uint32_t link_stm32_version(void)
 {
     return ulStmVersion;
 }
 
+/**
+  * @brief  Lấy boot ID của STM32, lấy từ log gần nhất.
+  * @param  None
+  * @retval Boot ID, 0 nếu chưa biết.
+  */
 uint32_t link_stm32_boot(void)
 {
     return ulLastBoot;
 }
 
+/**
+  * @brief  Hỏi STM32 có cho phép nạp firmware không.
+  * @param  ulSize: kích thước firmware
+  * @param  ulCrc: CRC32 của firmware.
+  * @retval Số thứ tự của khung, dùng để so với trả lời.
+  */
 uint16_t link_send_ota_prepare(uint32_t ulSize, uint32_t ulCrc)
 {
     uint8_t p[36];
@@ -104,11 +153,22 @@ uint16_t link_send_ota_prepare(uint32_t ulSize, uint32_t ulCrc)
     return usTxSeq;
 }
 
+/**
+  * @brief  Báo STM32 hủy phiên nạp firmware.
+  * @param  usSeq: số thứ tự của khung OTA_PREPARE.
+  * @retval None
+  */
 void link_send_ota_abort(uint16_t usSeq)
 {
     prvSend(COMM_OTA_ABORT, usSeq, NULL, 0);
 }
 
+/**
+  * @brief  Lấy trả lời của STM32 cho yêu cầu nạp firmware.
+  * @param  pucType: COMM_OTA_READY hoặc COMM_OTA_ABORT
+  * @param  pusSeq: số thứ tự của trả lời.
+  * @retval 1 nếu có trả lời, 0 nếu chưa.
+  */
 int link_take_ota_reply(uint8_t *pucType, uint16_t *pusSeq)
 {
     if (ucOtaReplyType == 0U) {
@@ -120,6 +180,11 @@ int link_take_ota_reply(uint8_t *pucType, uint16_t *pusSeq)
     return 1;
 }
 
+/**
+  * @brief  Kiểm tra và xóa yêu cầu gửi lại bảng tên.
+  * @param  None
+  * @retval 1 nếu cần gửi lại, 0 nếu không.
+  */
 uint8_t link_take_need_users(void)
 {
     uint8_t r = ucNeedUsers;
@@ -128,6 +193,11 @@ uint8_t link_take_need_users(void)
     return r;
 }
 
+/**
+  * @brief  Chuyển tiếp bản tin mã hóa từ MQTT xuống STM32.
+  * @param  pxMsg: bản tin cần chuyển.
+  * @retval None
+  */
 void link_forward(const CloudMsg *pxMsg)
 {
     if (ucSuspended) {
@@ -136,21 +206,43 @@ void link_forward(const CloudMsg *pxMsg)
     prvSend(pxMsg->type, ++usTxSeq, pxMsg->data, pxMsg->len);
 }
 
+/**
+  * @brief  Lấy tổng số byte đã nhận.
+  * @param  None
+  * @retval Số byte.
+  */
 uint32_t link_rx_bytes(void)
 {
     return ulRxBytes;
 }
 
+/**
+  * @brief  Lấy tổng số khung hợp lệ đã nhận.
+  * @param  None
+  * @retval Số khung.
+  */
 uint32_t link_rx_frames(void)
 {
     return ulRxFrames;
 }
 
+/**
+  * @brief  Kiểm tra STM32 còn gửi khung hay không.
+  * @param  None
+  * @retval 1 nếu có khung trong STM_ALIVE_MS gần đây, 0 nếu không.
+  */
 uint8_t link_stm32_alive(void)
 {
     return (ucEverRx && (millis() - ulLastRx) < STM_ALIVE_MS) ? 1 : 0;
 }
 
+/**
+  * @brief  Gửi trạng thái kết nối cho STM32.
+  * @param  wifi: 1: có WiFi
+  * @param  cloud: 1: có MQTT
+  * @param  pending: số log chờ gửi.
+  * @retval None
+  */
 void link_send_status(uint8_t wifi, uint8_t cloud, uint16_t pending)
 {
     uint8_t p[4];
@@ -164,6 +256,11 @@ void link_send_status(uint8_t wifi, uint8_t cloud, uint16_t pending)
     prvSend(COMM_STATUS, ++usTxSeq, p, 4);
 }
 
+/**
+  * @brief  Gửi giờ UTC cho STM32.
+  * @param  epoch: giờ UTC, đơn vị giây.
+  * @retval None
+  */
 void link_send_time(uint32_t epoch)
 {
     uint8_t p[4];
@@ -175,6 +272,15 @@ void link_send_time(uint32_t epoch)
     prvSend(COMM_TIME, ++usTxSeq, p, 4);
 }
 
+/* Private functions ---------------------------------------------------------*/
+/**
+  * @brief  Đóng gói và gửi 1 khung qua UART.
+  * @param  ucType: loại khung
+  * @param  usSeq: số thứ tự
+  * @param  pucPayload: nội dung, NULL nếu không có
+  * @param  usLen: số byte nội dung.
+  * @retval None
+  */
 static void prvSend(uint8_t ucType, uint16_t usSeq, const uint8_t *pucPayload, uint16_t usLen)
 {
     Comm_Frame xFrame;
@@ -193,6 +299,11 @@ static void prvSend(uint8_t ucType, uint16_t usSeq, const uint8_t *pucPayload, u
     }
 }
 
+/**
+  * @brief  Phân loại và xử lý 1 khung nhận từ STM32.
+  * @param  pxFrame: khung nhận được.
+  * @retval None
+  */
 static void prvHandleFrame(const Comm_Frame *pxFrame)
 {
     switch (pxFrame->type) {
@@ -225,6 +336,11 @@ static void prvHandleFrame(const Comm_Frame *pxFrame)
     }
 }
 
+/**
+  * @brief  Lưu log vào LittleFS rồi mới trả ACK, để không mất log khi mất điện.
+  * @param  pxFrame: khung LOG nhận được.
+  * @retval None
+  */
 static void prvHandleLog(const Comm_Frame *pxFrame)
 {
     const uint8_t  *p = pxFrame->payload;
@@ -236,6 +352,7 @@ static void prvHandleLog(const Comm_Frame *pxFrame)
         prvSend(COMM_REJECT, pxFrame->sequence, &ucCode, 1);
         return;
     }
+    /* Header không mã hóa, dùng để nhận biết log bị gửi trùng */
     ulDevice  = (uint32_t)Comm_GetLe(p, 4);
     ulBoot    = (uint32_t)Comm_GetLe(p + 4, 4);
     ulCounter = (uint32_t)Comm_GetLe(p + 8, 4);
@@ -255,11 +372,13 @@ static void prvHandleLog(const Comm_Frame *pxFrame)
         Serial.printf("[LOG] thiet bi %lu, boot %lu, su kien %lu: %u byte ma hoa -> hang doi MQTT\n",
                       (unsigned long)ulDevice, (unsigned long)ulBoot, (unsigned long)ulCounter,
                       (unsigned)pxFrame->length);
+        /* STM32 đã khởi động lại: tên phải được gửi lại */
         if (ulBoot != ulLastBoot) {
             ulLastBoot  = ulBoot;
             ucNeedUsers = 1;
         }
     }
 
+    /* Log trùng cũng trả ACK, vì ACK lần trước có thể đã bị mất */
     prvSend(COMM_ACK_STORED, pxFrame->sequence, NULL, 0);
 }

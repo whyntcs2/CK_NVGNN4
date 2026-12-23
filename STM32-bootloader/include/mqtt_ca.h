@@ -1,6 +1,15 @@
+/**
+  ******************************************************************************
+  * @file    mqtt_ca.h
+  * @brief   Chứng chỉ gốc ISRG Root X1 (Let's Encrypt) để xác thực máy chủ MQTT qua TLS.
+  ******************************************************************************
+  */
+
+/* Define to prevent recursive inclusion -------------------------------------*/
 #ifndef MQTT_CA_H
 #define MQTT_CA_H
 
+/* Exported constants --------------------------------------------------------*/
 static const char MQTT_CA_PEM[] =
 "-----BEGIN CERTIFICATE-----\n"
 "MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw\n"
@@ -35,4 +44,4 @@ static const char MQTT_CA_PEM[] =
 "-----END CERTIFICATE-----\n"
 ;
 
-#endif
+#endif /* MQTT_CA_H */

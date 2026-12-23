@@ -1,6 +1,10 @@
 /**
-  * stm32f10x_conf.h - cau hinh thu vien STM32F10x Standard Peripheral Library.
-  * stm32f10x.h tu include file nay khi co -DUSE_STDPERIPH_DRIVER (xem platformio.ini).
+  ******************************************************************************
+  * @file    stm32f10x_conf.h
+  * @brief   Cấu hình thư viện STM32F10x Standard Peripheral Library.
+  *          stm32f10x.h tự include file này khi có -DUSE_STDPERIPH_DRIVER
+  *          (xem platformio.ini).
+  ******************************************************************************
   */
 #ifndef __STM32F10x_CONF_H
 #define __STM32F10x_CONF_H

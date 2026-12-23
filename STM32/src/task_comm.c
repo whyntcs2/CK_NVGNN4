@@ -1,3 +1,14 @@
+/**
+  ******************************************************************************
+  * @file    task_comm.c
+  * @brief   Task Comm: giao tiếp với ESP32 qua USART1.
+  *          - Gửi log theo kiểu gửi lại đến khi có ACK, mỗi lúc chỉ 1 log đang chờ.
+  *          - Gửi HELLO, trạng thái cửa và kết quả lệnh từ xa.
+  *          - Nhận giờ UTC, tên người dùng, lệnh từ xa và yêu cầu cập nhật firmware.
+  ******************************************************************************
+  */
+
+/* Includes ------------------------------------------------------------------*/
 #include "task_comm.h"
 #include "comm_config.h"
 #include "comm_identity.h"
@@ -9,45 +20,65 @@
 #include "queue.h"
 #include <string.h>
 
+/* Private typedef -----------------------------------------------------------*/
+/**
+  * @brief  Trả lời của task điều khiển gửi cho task Comm
+  */
 typedef struct {
-    uint32_t id;
-    uint8_t kind;
-    uint8_t value;
+    uint32_t id;   /*!< Số thứ tự khung OTA hoặc số thứ tự lệnh */
+    uint8_t kind;  /*!< COMM_REPLY_OTA hoặc COMM_REPLY_CMD */
+    uint8_t value; /*!< Đồng ý OTA (0/1) hoặc kết quả COMM_CMD_xxx */
 } Comm_Reply;
 #define COMM_REPLY_OTA 0U
 #define COMM_REPLY_CMD 1U
 
+/**
+  * @brief  Các kết quả lệnh từ xa đang chờ gửi (tối đa 4)
+  */
 typedef struct {
-    uint32_t counter[4];
-    uint8_t status[4];
-    uint8_t count;
+    uint32_t counter[4]; /*!< Số thứ tự của lệnh */
+    uint8_t status[4];   /*!< Kết quả của lệnh */
+    uint8_t count;       /*!< Số kết quả đang chờ */
 } Comm_Results;
 
+/**
+  * @brief  Bản sao trạng thái cửa do task điều khiển cập nhật
+  */
 typedef struct {
-    TickType_t lock_end, door_end;
-    uint16_t fingerprints;
-    uint8_t lock, door_open, sensor_ok;
+    TickType_t lock_end, door_end;      /*!< Lúc hết khóa tạm và lúc cửa tự đóng */
+    uint16_t fingerprints;              /*!< Số mẫu vân tay */
+    uint8_t lock, door_open, sensor_ok; /*!< Giống Comm_DoorStatus */
 } Comm_DoorShadow;
 
+/**
+  * @brief  Các giai đoạn bắt tay cập nhật firmware
+  */
 typedef enum {
-    OTA_IDLE,
-    OTA_WAIT_MAIN,
-    OTA_QUIET,
-    OTA_CANCELLING
+    OTA_IDLE,      /*!< Không cập nhật */
+    OTA_WAIT_MAIN, /*!< Chờ task điều khiển đồng ý */
+    OTA_QUIET,     /*!< Đã đồng ý, ngừng gửi để ESP32 nạp */
+    OTA_CANCELLING /*!< Đang hủy, chờ báo xong cho các bên */
 } Comm_OtaPhase;
 
+/**
+  * @brief  Dữ liệu của phiên cập nhật firmware
+  */
 typedef struct {
-    Comm_OtaPhase phase;
-    uint16_t sequence;
-    uint32_t size;
-    TickType_t since;
-    BaseType_t decision;
-    BaseType_t prepare;
-    BaseType_t abort;
-    BaseType_t wire_abort;
+    Comm_OtaPhase phase;   /*!< Giai đoạn hiện tại */
+    uint16_t sequence;     /*!< Số thứ tự của khung OTA_PREPARE */
+    uint32_t size;         /*!< Kích thước firmware */
+    TickType_t since;      /*!< Lúc bắt đầu giai đoạn */
+    BaseType_t decision;   /*!< -1: chưa trả lời, pdTRUE: đồng ý, pdFALSE: từ chối */
+    BaseType_t prepare;    /*!< Còn phải báo PREPARE cho task điều khiển */
+    BaseType_t abort;      /*!< Còn phải báo ABORT cho task điều khiển */
+    BaseType_t wire_abort; /*!< Còn phải gửi khung ABORT cho ESP32 */
 } Comm_Ota;
 
+/**
+  * @brief  Các sự kiện chờ đưa vào hàng đợi của task điều khiển
+  */
 typedef struct {
+    /* Mỗi loại chỉ giữ 1 sự kiện, hàng đợi đầy thì thử lại ở vòng sau */
     Comm_Event status;
     Comm_Event names;
     Comm_Event reject;
@@ -56,33 +87,54 @@ typedef struct {
     BaseType_t has_command;
 } Comm_Notices;
 
-static QueueHandle_t log_queue, event_queue, reply_queue;
+/* Private variables ---------------------------------------------------------*/
+static QueueHandle_t log_queue, event_queue, reply_queue; /*!< Log chờ gửi, sự kiện gửi đi, trả lời nhận về */
+
+/**
+  * @brief  Tên của 1 người dùng
+  */
 typedef struct {
-    uint8_t length;
-    char name[COMM_NAME_MAX + 1U];
+    uint8_t length;                /*!< Số ký tự, 0: chưa có tên */
+    char name[COMM_NAME_MAX + 1U]; /*!< Tên, có '\0' ở cuối */
 } Comm_Name;
-static Comm_Name names[COMM_USER_MAX];
-static uint32_t names_t[COMM_USER_MAX];
-static uint32_t cmd_last;
-static Comm_DoorShadow door_shadow;
-static uint32_t boot_id, event_counter;
-static uint32_t clock_epoch;
-static TickType_t clock_tick;
-static BaseType_t clock_valid;
-static volatile BaseType_t ota_quiet;
+static Comm_Name names[COMM_USER_MAX];  /*!< Bảng tên theo ID */
+static uint32_t names_t[COMM_USER_MAX]; /*!< Phiên bản của từng tên, dùng để bỏ tên cũ */
+static uint32_t cmd_last;               /*!< Số thứ tự của lệnh từ xa mới nhất đã nhận */
+static Comm_DoorShadow door_shadow;     /*!< Trạng thái cửa, truy cập trong vùng găng */
+static uint32_t boot_id, event_counter; /*!< Boot ID và bộ đếm, cùng tạo thành IV */
+static uint32_t clock_epoch;            /*!< Giờ UTC tại thời điểm clock_tick */
+static TickType_t clock_tick;           /*!< Tick ứng với clock_epoch */
+static BaseType_t clock_valid;          /*!< pdTRUE: đã nhận được giờ từ ESP32 */
+static volatile BaseType_t ota_quiet;   /*!< pdTRUE: ngừng gửi và không nhận log mới */
 static void vTaskComm(void *argument);
 
+/* Private functions ---------------------------------------------------------*/
+/**
+  * @brief  Đổi ms sang tick, ít nhất là 1 tick.
+  * @param  ms: thời gian, đơn vị ms.
+  * @retval Số tick.
+  */
 static TickType_t prvTicks(uint32_t ms)
 {
     TickType_t ticks = pdMS_TO_TICKS(ms);
     return ticks != 0 ? ticks : 1;
 }
 
+/**
+  * @brief  Cấu hình USART1. Gọi trong main(), trước khi tạo task.
+  * @param  None
+  * @retval None
+  */
 void vTaskCommInitHardware(void)
 {
     CommUart_Init();
 }
 
+/**
+  * @brief  Xóa các hàng đợi khi tạo task không thành công.
+  * @param  None
+  * @retval None
+  */
 static void prvDeleteQueues(void)
 {
     if (reply_queue != NULL) { vQueueDelete(reply_queue); }
@@ -91,6 +143,11 @@ static void prvDeleteQueues(void)
     reply_queue = event_queue = log_queue = NULL;
 }
 
+/**
+  * @brief  Tạo hàng đợi, lấy boot ID mới và tạo task Comm.
+  * @param  priority: mức ưu tiên của task.
+  * @retval pdPASS nếu thành công, pdFAIL nếu hết heap, lỗi flash hoặc đã tạo rồi.
+  */
 BaseType_t xTaskCommCreate(UBaseType_t priority)
 {
     if (log_queue != NULL) { return pdFAIL; }
@@ -109,6 +166,16 @@ BaseType_t xTaskCommCreate(UBaseType_t priority)
     return pdPASS;
 }
 
+/**
+  * @brief  Tạo 1 bản ghi log, gắn giờ và số thứ tự.
+  * @param  record: bản ghi cần điền
+  * @param  user: ID người dùng, 0xFFFF nếu không xác định
+  * @param  method: 1: vân tay, 2: PIN, 3: hệ thống
+  * @param  result: 0: sai, 1: đúng, 2: cảnh báo
+  * @param  door: 0: đóng, 1: mở, 2: chưa rõ
+  * @param  reason: mã lý do LOG_R_xxx.
+  * @retval pdPASS nếu thành công, pdFAIL nếu tham số sai hoặc đang OTA.
+  */
 static BaseType_t prvMakeLog(Comm_Log *record, uint16_t user, uint8_t method,
                             uint8_t result, uint8_t door, uint8_t reason)
 {
@@ -120,6 +187,7 @@ static BaseType_t prvMakeLog(Comm_Log *record, uint16_t user, uint8_t method,
     }
     memset(record, 0, sizeof(*record));
     record->device = COMM_DEVICE_ID;
+    /* Bộ đếm là 1 phần của IV: mỗi bản tin phải lấy 1 số riêng */
     taskENTER_CRITICAL();
     counter = (event_counter != UINT32_MAX) ? ++event_counter : 0U;
     record->time_quality = clock_valid ? 1U : 0U;
@@ -140,6 +208,15 @@ static BaseType_t prvMakeLog(Comm_Log *record, uint16_t user, uint8_t method,
     return pdPASS;
 }
 
+/**
+  * @brief  Đưa 1 log vào hàng đợi, không chờ. Gọi được từ mọi task.
+  * @param  user: ID người dùng, 0xFFFF nếu không xác định
+  * @param  method: 1: vân tay, 2: PIN, 3: hệ thống
+  * @param  result: 0: sai, 1: đúng, 2: cảnh báo
+  * @param  door: 0: đóng, 1: mở, 2: chưa rõ
+  * @param  reason: mã lý do LOG_R_xxx.
+  * @retval pdPASS nếu thành công, giá trị khác nếu bị bỏ.
+  */
 BaseType_t xTaskCommLog(uint16_t user, uint8_t method, uint8_t result,
                        uint8_t door, uint8_t reason)
 {
@@ -148,22 +225,44 @@ BaseType_t xTaskCommLog(uint16_t user, uint8_t method, uint8_t result,
     return xQueueSendToBack(log_queue, &record, 0);
 }
 
+/**
+  * @brief  Lấy số log chưa được ESP32 xác nhận.
+  * @param  None
+  * @retval Số log trong hàng đợi.
+  */
 UBaseType_t uxTaskCommPendingLogs(void)
 {
     return (log_queue != NULL) ? uxQueueMessagesWaiting(log_queue) : 0;
 }
 
+/**
+  * @brief  Lấy 1 sự kiện của task Comm.
+  * @param  event: nơi ghi sự kiện
+  * @param  wait: thời gian chờ tối đa.
+  * @retval pdPASS nếu có sự kiện, pdFAIL nếu không.
+  */
 BaseType_t xTaskCommGetEvent(Comm_Event *event, TickType_t wait)
 {
     if (event_queue == NULL || event == NULL) { return pdFAIL; }
     return xQueueReceive(event_queue, event, wait);
 }
 
+/**
+  * @brief  Lấy hàng đợi sự kiện để đưa vào Queue Set.
+  * @param  None
+  * @retval Hàng đợi sự kiện, NULL nếu chưa tạo task.
+  */
 QueueHandle_t xTaskCommEventQueue(void)
 {
     return event_queue;
 }
 
+/**
+  * @brief  Task điều khiển trả lời yêu cầu cập nhật firmware.
+  * @param  sequence: số thứ tự nhận trong COMM_EVT_OTA_PREPARE
+  * @param  allow: pdTRUE: đồng ý, pdFALSE: từ chối.
+  * @retval pdPASS nếu đã gửi, giá trị khác nếu lỗi.
+  */
 BaseType_t xTaskCommOtaRespond(uint16_t sequence, BaseType_t allow)
 {
     Comm_Reply reply;
@@ -174,6 +273,12 @@ BaseType_t xTaskCommOtaRespond(uint16_t sequence, BaseType_t allow)
     return xQueueSendToBack(reply_queue, &reply, 0);
 }
 
+/**
+  * @brief  Task điều khiển trả kết quả của lệnh từ xa.
+  * @param  counter: số thứ tự của lệnh
+  * @param  status: kết quả COMM_CMD_xxx.
+  * @retval pdPASS nếu đã gửi, giá trị khác nếu lỗi.
+  */
 BaseType_t xTaskCommCommandResult(uint32_t counter, uint8_t status)
 {
     Comm_Reply reply;
@@ -184,6 +289,16 @@ BaseType_t xTaskCommCommandResult(uint32_t counter, uint8_t status)
     return xQueueSendToBack(reply_queue, &reply, 0);
 }
 
+/**
+  * @brief  Task điều khiển cập nhật trạng thái cửa.
+  * @param  lock: trạng thái COMM_LOCK_xxx
+  * @param  lock_end: lúc hết khóa tạm
+  * @param  door_open: 1: cửa đang mở
+  * @param  door_end: lúc cửa tự đóng
+  * @param  sensor_ok: 1: AS608 giao tiếp tốt
+  * @param  fingerprints: số mẫu vân tay.
+  * @retval None
+  */
 void vTaskCommSetDoor(uint8_t lock, TickType_t lock_end, uint8_t door_open, TickType_t door_end,
                       uint8_t sensor_ok, uint16_t fingerprints)
 {
@@ -197,6 +312,13 @@ void vTaskCommSetDoor(uint8_t lock, TickType_t lock_end, uint8_t door_open, Tick
     taskEXIT_CRITICAL();
 }
 
+/**
+  * @brief  Lấy tên của 1 người dùng.
+  * @param  user: ID người dùng
+  * @param  out: bộ đệm nhận tên, luôn có '\0' ở cuối
+  * @param  capacity: kích thước bộ đệm.
+  * @retval pdTRUE nếu có tên, pdFALSE nếu chưa có.
+  */
 BaseType_t xTaskCommCopyName(uint16_t user, char *out, size_t capacity)
 {
     size_t count;
@@ -214,6 +336,11 @@ BaseType_t xTaskCommCopyName(uint16_t user, char *out, size_t capacity)
     return found;
 }
 
+/**
+  * @brief  Đóng gói và gửi 1 khung cho ESP32.
+  * @param  frame: khung cần gửi.
+  * @retval 1 nếu đã nhận gửi, 0 nếu UART đang bận.
+  */
 static int prvSend(const Comm_Frame *frame)
 {
     static uint8_t bytes[COMM_FRAME_MAX];
@@ -221,6 +348,13 @@ static int prvSend(const Comm_Frame *frame)
     return count != 0 && CommUart_Send(bytes, count);
 }
 
+/**
+  * @brief  Thêm 1 kết quả lệnh vào danh sách chờ gửi, đầy thì bỏ.
+  * @param  results: danh sách kết quả
+  * @param  counter: số thứ tự của lệnh
+  * @param  status: kết quả COMM_CMD_xxx.
+  * @retval None
+  */
 static void prvQueueResult(Comm_Results *results, uint32_t counter, uint8_t status)
 {
     if (results->count < 4U) {
@@ -229,6 +363,12 @@ static void prvQueueResult(Comm_Results *results, uint32_t counter, uint8_t stat
     }
 }
 
+/**
+  * @brief  Lấy trạng thái cửa tại thời điểm hiện tại.
+  * @param  status: nơi ghi trạng thái
+  * @param  now: thời điểm hiện tại.
+  * @retval Giá trị gộp các trường, dùng để phát hiện thay đổi (không gồm số giây còn lại).
+  */
 static uint32_t prvDoorStatus(Comm_DoorStatus *status, TickType_t now)
 {
     Comm_DoorShadow shadow;
@@ -249,10 +389,19 @@ static uint32_t prvDoorStatus(Comm_DoorStatus *status, TickType_t now)
            ((uint32_t)status->fingerprints << 16);
 }
 
+/**
+  * @brief  Mã hóa và gửi kết quả lệnh hoặc trạng thái cửa.
+  * @param  out: khung có bản tin Protobuf ghi sẵn sau phần header
+  * @param  type: loại khung
+  * @param  sequence: số thứ tự của khung
+  * @param  pb_length: số byte của bản tin Protobuf.
+  * @retval 1 nếu đã gửi, 0 nếu lỗi hoặc UART đang bận.
+  */
 static int prvSendUp(Comm_Frame *out, uint8_t type, uint16_t sequence, size_t pb_length)
 {
     uint32_t counter;
     if (pb_length == 0U) { return 0; }
+    /* Mỗi lần mã hóa lấy 1 số mới, kể cả khi gửi lại, để không trùng IV */
     taskENTER_CRITICAL();
     counter = event_counter != UINT32_MAX ? ++event_counter : 0U;
     taskEXIT_CRITICAL();
@@ -263,6 +412,12 @@ static int prvSendUp(Comm_Frame *out, uint8_t type, uint16_t sequence, size_t pb
     return out->length != 0U && prvSend(out);
 }
 
+/**
+  * @brief  Bắt đầu hủy phiên cập nhật firmware.
+  * @param  ota: phiên cập nhật
+  * @param  send_abort: pdTRUE: báo cả cho ESP32, pdFALSE: ESP32 là bên hủy.
+  * @retval None
+  */
 static void prvCancelOta(Comm_Ota *ota, BaseType_t send_abort)
 {
     ota->phase = OTA_CANCELLING;
@@ -272,6 +427,16 @@ static void prvCancelOta(Comm_Ota *ota, BaseType_t send_abort)
     ota_quiet = pdFALSE;
 }
 
+/**
+  * @brief  Chuyển các sự kiện đang chờ sang hàng đợi của task điều khiển.
+  * @note   Hàng đợi đầy thì giữ lại sự kiện và thử lại ở vòng sau.
+  * @param  ota: phiên cập nhật
+  * @param  notices: các sự kiện đang chờ
+  * @param  link: pdTRUE: đang có kết nối với ESP32
+  * @param  reported_link: trạng thái kết nối đã báo lần trước
+  * @param  reported_full: trạng thái đầy hàng đợi log đã báo lần trước.
+  * @retval None
+  */
 static void prvPublish(Comm_Ota *ota, Comm_Notices *notices, BaseType_t link,
                        BaseType_t *reported_link, BaseType_t *reported_full)
 {
@@ -320,8 +485,14 @@ static void prvPublish(Comm_Ota *ota, Comm_Notices *notices, BaseType_t link,
     }
 }
 
+/**
+  * @brief  Vòng lặp của task: nhận khung, xử lý OTA rồi gửi tối đa 1 khung.
+  * @param  argument: không sử dụng.
+  * @retval None
+  */
 static void vTaskComm(void *argument)
 {
+    /* Đặt static vì quá lớn so với stack của task */
     static Comm_Parser parser;
     static Comm_Frame frame, outgoing;
     Comm_Log pending, removed;
@@ -350,6 +521,7 @@ static void vTaskComm(void *argument)
     for (;;) {
         vTaskLedHeartbeat(LED_WDT_COMM);
         now = xTaskGetTickCount();
+        /* Cộng dồn số giây đã trôi qua vào giờ UTC để bộ đếm tick tràn cũng không sai */
         taskENTER_CRITICAL();
         if (clock_valid) {
             seconds = (uint32_t)((TickType_t)(now - clock_tick) / configTICK_RATE_HZ);
@@ -357,17 +529,20 @@ static void vTaskComm(void *argument)
             clock_tick += (TickType_t)(seconds * configTICK_RATE_HZ);
         }
         taskEXIT_CRITICAL();
+        /* Bị mất byte, hoặc quá 250 ms không có byte mới: bỏ khung đang nhận dở */
         if (CommUart_Dropped() != dropped) {
             dropped = CommUart_Dropped();
             parser.used = 0;
         }
         if ((TickType_t)(now - last_byte) >= prvTicks(250)) { parser.used = 0; }
+        /* Giới hạn 256 byte mỗi vòng để các phần sau không bị chậm */
         for (budget = 0; budget < 256 && CommUart_Read(&byte); ++budget) {
             last_byte = xTaskGetTickCount();
             Comm_ParserFeed(&parser, byte);
             while (Comm_ParserNext(&parser, &frame)) {
                 last_peer = xTaskGetTickCount();
                 seen_peer = pdTRUE;
+                /* ESP32 đã lưu log: bây giờ mới xóa khỏi hàng đợi */
                 if (frame.type == COMM_ACK_STORED && has_pending && frame.length == 0 &&
                     frame.sequence == pending_sequence) {
                     xQueueReceive(log_queue, &removed, 0);
@@ -375,6 +550,7 @@ static void vTaskComm(void *argument)
                     attempts = 0;
                 } else if (frame.type == COMM_REJECT && has_pending && frame.length == 1 &&
                            frame.sequence == pending_sequence) {
+                    /* ESP32 từ chối: log sai định dạng thì bỏ, các lỗi khác thì gửi lại sau */
                     notices.reject.type = COMM_EVT_REJECT;
                     notices.reject.sequence = frame.sequence;
                     notices.reject.value = frame.payload[0];
@@ -386,6 +562,7 @@ static void vTaskComm(void *argument)
                     }
                 } else if (frame.type == COMM_TIME && frame.length == 4 &&
                            Comm_GetLe(frame.payload, 4) >= 1577836800UL) {
+                    /* Nhận giờ UTC (chỉ nhận giờ từ năm 2020 trở đi) */
                     taskENTER_CRITICAL();
                     clock_epoch = (uint32_t)Comm_GetLe(frame.payload, 4);
                     clock_tick = xTaskGetTickCount();
@@ -399,6 +576,7 @@ static void vTaskComm(void *argument)
                     notices.status.value = (uint32_t)Comm_GetLe(frame.payload + 2, 2);
                     notices.has_status = pdTRUE;
                 } else if (frame.type == COMM_USER) {
+                    /* Chỉ nhận tên có phiên bản mới hơn, để chống phát lại */
                     if (CommSeal_OpenName(&frame, boot_id, &name_id, &name_t, name_text, &name_length) &&
                         name_t > names_t[name_id]) {
                         names_t[name_id] = name_t;
@@ -412,6 +590,7 @@ static void vTaskComm(void *argument)
                         notices.has_names = pdTRUE;
                     }
                 } else if (frame.type == COMM_CMD && !ota_quiet) {
+                    /* Lệnh từ xa: sai tag thì bỏ im lặng, các trường hợp khác đều trả kết quả */
                     opened = CommSeal_OpenCommand(&frame, &command);
                     if (opened < 0) {
                         prvQueueResult(&results, command.counter, COMM_CMD_REJECT_INVALID);
@@ -423,6 +602,7 @@ static void vTaskComm(void *argument)
                     } else if (opened > 0 && notices.has_command) {
                         prvQueueResult(&results, command.counter, COMM_CMD_FAILED);
                     } else if (opened > 0) {
+                        /* Lệnh hợp lệ: ghi nhớ số thứ tự rồi chuyển cho task điều khiển */
                         if (command.counter > cmd_last) { cmd_last = command.counter; }
                         memset(&notices.command, 0, sizeof(notices.command));
                         notices.command.type = COMM_EVT_COMMAND;
@@ -433,6 +613,7 @@ static void vTaskComm(void *argument)
                         notices.has_command = pdTRUE;
                     }
                 } else if (frame.type == COMM_OTA_PREPARE && frame.length == 36 && ota.phase == OTA_IDLE) {
+                    /* ESP32 xin nạp firmware: hỏi task điều khiển */
                     ota.phase = OTA_WAIT_MAIN;
                     ota.sequence = frame.sequence;
                     ota.size = (uint32_t)Comm_GetLe(frame.payload, 4);
@@ -442,11 +623,13 @@ static void vTaskComm(void *argument)
                 } else if (frame.type == COMM_OTA_ABORT && frame.length == 0 &&
                            (ota.phase == OTA_WAIT_MAIN || ota.phase == OTA_QUIET) &&
                            frame.sequence == ota.sequence) {
+                    /* ESP32 hủy cập nhật */
                     prvCancelOta(&ota, pdFALSE);
                 }
             }
         }
         now = xTaskGetTickCount();
+        /* Nhận trả lời của task điều khiển */
         while (xQueueReceive(reply_queue, &reply, 0) == pdPASS) {
             if (reply.kind == COMM_REPLY_CMD) {
                 prvQueueResult(&results, reply.id, reply.value);
@@ -458,13 +641,16 @@ static void vTaskComm(void *argument)
                 prvCancelOta(&ota, pdTRUE);
             }
         }
+        /* Task điều khiển từ chối hoặc không trả lời kịp */
         if (ota.phase == OTA_WAIT_MAIN &&
             (ota.decision == pdFALSE || (TickType_t)(now - ota.since) >= prvTicks(COMM_OTA_MAIN_MS))) {
             prvCancelOta(&ota, pdTRUE);
         }
+        /* ESP32 không nạp: hoạt động trở lại */
         if (ota.phase == OTA_QUIET && (TickType_t)(now - ota.since) >= prvTicks(COMM_OTA_HOLD_MS)) {
             prvCancelOta(&ota, pdTRUE);
         }
+        /* Chỉ báo READY khi đã gửi hết log và kết quả lệnh */
         if (ota.phase == OTA_WAIT_MAIN && ota.decision == pdTRUE && !has_pending &&
             uxTaskCommPendingLogs() == 0 && results.count == 0U) {
             memset(&outgoing, 0, sizeof(outgoing));
@@ -476,25 +662,31 @@ static void vTaskComm(void *argument)
                 ota_quiet = pdTRUE;
             }
         }
+        /* Gửi ABORT cho ESP32, UART bận thì thử lại ở vòng sau */
         if (ota.phase == OTA_CANCELLING && ota.wire_abort) {
             memset(&outgoing, 0, sizeof(outgoing));
             outgoing.type = COMM_OTA_ABORT;
             outgoing.sequence = ota.sequence;
             if (prvSend(&outgoing)) { ota.wire_abort = pdFALSE; }
         }
+        /* Còn nhận được khung trong COMM_LINK_TIMEOUT_MS là còn kết nối */
         link = seen_peer && (TickType_t)(now - last_peer) < prvTicks(COMM_LINK_TIMEOUT_MS);
         prvPublish(&ota, &notices, link, &reported_link, &reported_full);
         if (ota.phase == OTA_CANCELLING && !ota.abort && !ota.wire_abort) {
             ota.phase = OTA_IDLE;
         }
         door_key = prvDoorStatus(&door, now);
+        /* Mất kết nối: có lại thì gửi trạng thái cửa ngay */
         if (!link) { door_sent = UINT32_MAX; }
+        /* Mỗi vòng gửi tối đa 1 khung, theo thứ tự ưu tiên:
+           kết quả lệnh, HELLO, trạng thái cửa, log */
         if (!ota_quiet) {
             if (results.count != 0U) {
                 memset(&outgoing, 0, sizeof(outgoing));
                 if (prvSendUp(&outgoing, COMM_CMD_RESULT, sequence + 1U,
                               CommPb_EncodeResult(results.counter[0], results.status[0],
                                                   outgoing.payload + COMM_SEAL_HDR, COMM_PAYLOAD_MAX - COMM_SEAL_OVERHEAD))) {
+                    /* Gửi được rồi mới bỏ kết quả khỏi danh sách */
                     sequence++;
                     results.count--;
                     memmove(results.counter, results.counter + 1, results.count * sizeof(results.counter[0]));
@@ -518,11 +710,13 @@ static void vTaskComm(void *argument)
                     door_sent = door_key;
                 }
             } else {
+                /* Chỉ xem trước log ở đầu hàng đợi, chưa lấy ra */
                 if (!has_pending && xQueuePeek(log_queue, &pending, 0) == pdPASS) {
                     has_pending = pdTRUE;
                     pending_sequence = ++sequence;
                     attempts = 0;
                 }
+                /* Gửi lần đầu, hoặc gửi lại khi quá hạn mà chưa có ACK */
                 if (has_pending && (attempts == 0 || (TickType_t)(now - last_send) >=
                     prvTicks(attempts < 3 ? COMM_ACK_MS : COMM_RETRY_SLOW_MS))) {
                     memset(&outgoing, 0, sizeof(outgoing));
@@ -536,6 +730,7 @@ static void vTaskComm(void *argument)
                 }
             }
         }
+        /* Ngủ đến khi có byte mới, tối đa 20 ms */
         ulTaskNotifyTake(pdTRUE, prvTicks(20));
     }
 }

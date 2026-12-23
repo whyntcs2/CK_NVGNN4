@@ -1,5 +1,15 @@
+/**
+  ******************************************************************************
+  * @file    ctrl_menu.c
+  * @brief   Menu quản lý của khóa cửa: thêm, xóa, đăng ký lại, tra vân tay và đổi PIN.
+  *          Vân tay luôn tạm dừng trong suốt thời gian ở menu.
+  ******************************************************************************
+  */
+
+/* Includes ------------------------------------------------------------------*/
 #include "ctrl_internal.h"
 
+/* Private function prototypes -----------------------------------------------*/
 static void       prvMenuKeyAuth(char cKey);
 static void       prvMenuKeyMain(char cKey);
 static void       prvMenuKeyList(char cKey);
@@ -13,11 +23,22 @@ static void       prvMenuUndoAdd(void);
 static BaseType_t prvPinUsedByOther(const char *pcPin, uint16_t usId);
 static void       prvMenuStep(const AS608_Event *pxEvent);
 
+/* Private functions ---------------------------------------------------------*/
+/**
+  * @brief  Kiểm tra có đang ở trong menu hay không.
+  * @param  None
+  * @retval pdTRUE nếu đang ở menu, pdFALSE nếu không.
+  */
 BaseType_t xCtrlIsMenuState(void)
 {
     return (xCtrl.eState >= CTRL_STATE_MENU_AUTH) ? pdTRUE : pdFALSE;
 }
 
+/**
+  * @brief  Vào menu: dừng quét vân tay và hỏi PIN admin.
+  * @param  None
+  * @retval None
+  */
 void vCtrlEnterMenu(void)
 {
     if (xCtrl.eState == CTRL_STATE_SCAN) {
@@ -32,12 +53,22 @@ void vCtrlEnterMenu(void)
     vCtrlShowMenu();
 }
 
+/**
+  * @brief  Thoát menu, về màn quét vân tay.
+  * @param  None
+  * @retval None
+  */
 void vCtrlExitMenu(void)
 {
     xCtrl.eMenuItem = CTRL_ITEM_NONE;
     vCtrlBackToScan();
 }
 
+/**
+  * @brief  Về menu chính.
+  * @param  None
+  * @retval None
+  */
 void vCtrlMenuMain(void)
 {
     xCtrl.eState         = CTRL_STATE_MENU_MAIN;
@@ -48,16 +79,23 @@ void vCtrlMenuMain(void)
     vCtrlShowMenu();
 }
 
+/**
+  * @brief  Chuyển phím đến hàm xử lý của trạng thái menu hiện tại.
+  * @param  cKey: phím vừa bấm.
+  * @retval None
+  */
 void vCtrlHandleMenuKey(char cKey)
 {
+    /* Phím D chỉ có tác dụng thoát ở màn nhập PIN admin */
     if (cKey == KEYPAD_KEY_MENU) {
         if (xCtrl.eState == CTRL_STATE_MENU_AUTH) {
             vCtrlExitMenu();
         }
         return;
     }
-    xCtrl.xStateSince = xTaskGetTickCount();
+    xCtrl.xStateSince = xTaskGetTickCount(); /* Có bấm phím: tính lại thời gian chờ */
 
+    /* Đang hiện kết quả: phím đầu tiên chỉ tắt thông báo và hiện lại menu */
     if (xCtrl.eState == CTRL_STATE_MENU_MAIN && xCtrl.xRedrawPending == pdTRUE) {
         xCtrl.xRedrawPending = pdFALSE;
         xTaskBuzzerPlay(BUZZER_SOUND_BEEP, 0);
@@ -72,6 +110,7 @@ void vCtrlHandleMenuKey(char cKey)
     case CTRL_STATE_MENU_CONFIRM: prvMenuKeyConfirm(cKey); break;
     case CTRL_STATE_MENU_PIN:     prvMenuKeyPin(cKey);     break;
     case CTRL_STATE_MENU_BUSY:
+        /* Hủy việc đang chờ đặt tay */
         if (cKey == CTRL_KEY_BACK && xCtrl.xWaitIndex == pdFALSE &&
             xCtrl.eMenuItem != CTRL_ITEM_DELETE && xCtrl.eMenuItem != CTRL_ITEM_UNDO_ADD) {
             xTaskAS608SendCommand(AS608_CMD_CANCEL, 0, pdMS_TO_TICKS(CTRL_CMD_WAIT_MS));
@@ -82,6 +121,12 @@ void vCtrlHandleMenuKey(char cKey)
     }
 }
 
+/**
+  * @brief  Nhập PIN admin để vào menu.
+  * @note   Ở màn này phím B là 1 ký tự có thể có trong PIN, không phải phím thoát.
+  * @param  cKey: phím vừa bấm.
+  * @retval None
+  */
 static void prvMenuKeyAuth(char cKey)
 {
     uint8_t i;
@@ -102,6 +147,7 @@ static void prvMenuKeyAuth(char cKey)
     }
 
     xCtrl.ucPinLen = 0U;
+    /* So sánh đủ 4 phím, không dừng sớm, để thời gian không lộ phím đúng */
     for (i = 0U; i < CTRL_PIN_LEN; i++) {
         ucDiff |= (uint8_t)(xCtrl.cPinBuf[i] ^ CTRL_ADMIN_PIN[i]);
     }
@@ -113,6 +159,7 @@ static void prvMenuKeyAuth(char cKey)
         return;
     }
 
+    /* Sai PIN admin tính chung với số lần sai PIN mở cửa */
     xCtrl.ucPinFail++;
     xFlashStoreSetPinFails(xCtrl.ucPinFail);
     vCtrlLog(LOG_USER_NONE, LOG_M_PIN, LOG_RES_FAIL, LOG_DOOR_CLOSED, LOG_R_ADMIN_FAIL);
@@ -124,6 +171,11 @@ static void prvMenuKeyAuth(char cKey)
     vCtrlShowMenu();
 }
 
+/**
+  * @brief  Chọn mục trong menu chính.
+  * @param  cKey: phím vừa bấm.
+  * @retval None
+  */
 static void prvMenuKeyMain(char cKey)
 {
     if (cKey == CTRL_KEY_BACK) {
@@ -132,30 +184,30 @@ static void prvMenuKeyMain(char cKey)
     }
 
     switch (cKey) {
-    case '1':
+    case '1': /* Thêm người */
         xCtrl.eMenuItem = CTRL_ITEM_ADD;
         xCtrl.eState    = CTRL_STATE_MENU_BUSY;
         xTaskAS608SendCommand(AS608_CMD_ENROLL, 0, pdMS_TO_TICKS(CTRL_CMD_WAIT_MS));
         break;
-    case '4':
+    case '4': /* Tra vân tay */
         xCtrl.eMenuItem = CTRL_ITEM_LOOKUP;
         xCtrl.eState    = CTRL_STATE_MENU_BUSY;
         xTaskAS608SendCommand(AS608_CMD_LOOKUP, 0, pdMS_TO_TICKS(CTRL_CMD_WAIT_MS));
         break;
-    case '2':
+    case '2': /* Xóa người */
         prvMenuStartList(CTRL_ITEM_DELETE);
         return;
-    case '3':
+    case '3': /* Đăng ký lại vân tay */
         prvMenuStartList(CTRL_ITEM_REENROLL);
         return;
-    case '5':
+    case '5': /* Đổi PIN */
         prvMenuStartList(CTRL_ITEM_CHANGE_PIN);
         return;
-    case '0':
+    case '0': /* Phím ẩn: xem heap và stack */
         vCtrlShowDiag();
         return;
 #ifdef COMM_BENCH
-    case '9':
+    case '9': /* Phím ẩn: đo thời gian đóng gói */
         vCtrlShowBench();
         return;
 #endif
@@ -168,6 +220,11 @@ static void prvMenuKeyMain(char cKey)
     vCtrlShowMenu();
 }
 
+/**
+  * @brief  Yêu cầu AS608 đọc danh sách ID trước khi cho chọn.
+  * @param  eItem: mục menu cần chọn ID: xóa, đăng ký lại hoặc đổi PIN.
+  * @retval None
+  */
 static void prvMenuStartList(Ctrl_MenuItem eItem)
 {
     xTaskBuzzerPlay(BUZZER_SOUND_BEEP, 0);
@@ -179,11 +236,17 @@ static void prvMenuStartList(Ctrl_MenuItem eItem)
     vCtrlShowMenu();
 }
 
+/**
+  * @brief  Chọn ID trong danh sách: A lên, B xuống, # chọn, C quay lại.
+  * @param  cKey: phím vừa bấm.
+  * @retval None
+  */
 static void prvMenuKeyList(char cKey)
 {
     if (cKey == CTRL_KEY_UP) {
         if (xCtrl.usListPos > 0U) {
             xCtrl.usListPos--;
+            /* Cuộn lên khi vị trí chọn vượt khỏi dòng đầu */
             if (xCtrl.usListPos < xCtrl.usListTop) {
                 xCtrl.usListTop = xCtrl.usListPos;
             }
@@ -195,6 +258,7 @@ static void prvMenuKeyList(char cKey)
     if (cKey == CTRL_KEY_DOWN) {
         if (xCtrl.usListPos + 1U < xCtrl.usListCount) {
             xCtrl.usListPos++;
+            /* Cuộn xuống khi vị trí chọn vượt khỏi dòng cuối */
             if (xCtrl.usListPos >= xCtrl.usListTop + CTRL_LIST_ROWS) {
                 xCtrl.usListTop = (uint16_t)(xCtrl.usListPos - (CTRL_LIST_ROWS - 1U));
             }
@@ -213,6 +277,7 @@ static void prvMenuKeyList(char cKey)
     }
 
     xTaskBuzzerPlay(BUZZER_SOUND_BEEP, 0);
+    /* Đã chọn ID: chuyển sang bước tiếp theo của mục menu */
     if (xCtrl.eMenuItem == CTRL_ITEM_DELETE) {
         xCtrl.eState = CTRL_STATE_MENU_CONFIRM;
     } else if (xCtrl.eMenuItem == CTRL_ITEM_REENROLL) {
@@ -225,11 +290,21 @@ static void prvMenuKeyList(char cKey)
     vCtrlShowMenu();
 }
 
+/**
+  * @brief  Lấy số ID cần xét của danh sách.
+  * @param  None
+  * @retval 32 khi đổi PIN (chỉ ID 0..31 có PIN), 300 với các mục khác.
+  */
 static uint16_t prvListLimit(void)
 {
     return (xCtrl.eMenuItem == CTRL_ITEM_CHANGE_PIN) ? (uint16_t)FLASH_STORE_MAX_PIN : (uint16_t)AS608_MAX_ID;
 }
 
+/**
+  * @brief  Kiểm tra ID có nằm trong danh sách hay không.
+  * @param  usId: ID cần kiểm tra.
+  * @retval pdTRUE nếu ID có vân tay hoặc có PIN, pdFALSE nếu không.
+  */
 static BaseType_t prvListHasId(uint16_t usId)
 {
     if (xTaskAS608HasId(usId) == pdTRUE) {
@@ -241,6 +316,11 @@ static BaseType_t prvListHasId(uint16_t usId)
     return pdFALSE;
 }
 
+/**
+  * @brief  Đếm số ID trong danh sách.
+  * @param  None
+  * @retval Số ID.
+  */
 static uint16_t prvListCount(void)
 {
     uint16_t usId;
@@ -255,6 +335,12 @@ static uint16_t prvListCount(void)
     return usCount;
 }
 
+/**
+  * @brief  Lấy ID tại 1 vị trí trong danh sách.
+  * @param  usOrder: vị trí, tính từ 0
+  * @param  pusId: ID tại vị trí đó, chỉ hợp lệ khi trả về pdTRUE.
+  * @retval pdTRUE nếu có, pdFALSE nếu vượt quá cuối danh sách.
+  */
 BaseType_t xCtrlListIdAt(uint16_t usOrder, uint16_t *pusId)
 {
     uint16_t usId;
@@ -272,6 +358,11 @@ BaseType_t xCtrlListIdAt(uint16_t usOrder, uint16_t *pusId)
     return pdFALSE;
 }
 
+/**
+  * @brief  Xác nhận xóa người: # đồng ý, B hủy.
+  * @param  cKey: phím vừa bấm.
+  * @retval None
+  */
 static void prvMenuKeyConfirm(char cKey)
 {
     if (cKey == CTRL_KEY_OK) {
@@ -285,12 +376,18 @@ static void prvMenuKeyConfirm(char cKey)
     }
 }
 
+/**
+  * @brief  Nhập PIN mới gồm 4 chữ số: C xóa, B hủy.
+  * @param  cKey: phím vừa bấm.
+  * @retval None
+  */
 static void prvMenuKeyPin(char cKey)
 {
     char    cOld[CTRL_PIN_LEN];
     uint8_t i;
 
     if (cKey == CTRL_KEY_BACK) {
+        /* Người mới bắt buộc có PIN: hủy thì xóa luôn vân tay vừa đăng ký */
         if (xCtrl.eMenuItem == CTRL_ITEM_ADD) {
             prvMenuUndoAdd();
         } else {
@@ -317,6 +414,7 @@ static void prvMenuKeyPin(char cKey)
     }
     xCtrl.ucPinLen = 0U;
 
+    /* PIN dùng để biết ai mở cửa nên không được trùng nhau */
     if (prvPinUsedByOther(xCtrl.cPinBuf, xCtrl.usMenuId) == pdTRUE) {
         xTaskBuzzerPlay(BUZZER_SOUND_DENIED, 0);
         vCtrlShowMenu();
@@ -324,6 +422,7 @@ static void prvMenuKeyPin(char cKey)
         return;
     }
 
+    /* Lưu flash, nếu lỗi thì trả lại PIN cũ trong RAM */
     for (i = 0U; i < CTRL_PIN_LEN; i++) {
         cOld[i] = xCtrl.cPins[xCtrl.usMenuId][i];
         xCtrl.cPins[xCtrl.usMenuId][i] = xCtrl.cPinBuf[i];
@@ -345,6 +444,11 @@ static void prvMenuKeyPin(char cKey)
     vCtrlLineNumber(2, "DA LUU PIN ID ", xCtrl.usMenuId, "");
 }
 
+/**
+  * @brief  Hủy thêm người: xóa vân tay vừa đăng ký.
+  * @param  None
+  * @retval None
+  */
 static void prvMenuUndoAdd(void)
 {
     xTaskBuzzerPlay(BUZZER_SOUND_DENIED, 0);
@@ -354,6 +458,12 @@ static void prvMenuUndoAdd(void)
     vCtrlShowMenu();
 }
 
+/**
+  * @brief  Kiểm tra PIN đã thuộc về người khác hay chưa.
+  * @param  pcPin: PIN cần kiểm tra
+  * @param  usId: ID đang đặt PIN.
+  * @retval pdTRUE nếu đã có người khác dùng, pdFALSE nếu chưa.
+  */
 static BaseType_t prvPinUsedByOther(const char *pcPin, uint16_t usId)
 {
     uint16_t usOwner;
@@ -364,6 +474,11 @@ static BaseType_t prvPinUsedByOther(const char *pcPin, uint16_t usId)
     return pdFALSE;
 }
 
+/**
+  * @brief  Xử lý sự kiện của AS608 khi đang ở menu.
+  * @param  pxEvent: sự kiện nhận được.
+  * @retval None
+  */
 void vCtrlHandleMenuEvent(const AS608_Event *pxEvent)
 {
     if (pxEvent->eType == AS608_EVT_READY) {
@@ -372,12 +487,13 @@ void vCtrlHandleMenuEvent(const AS608_Event *pxEvent)
         vCtrlShowStatus();
         return;
     }
+    /* Không chờ AS608 thì bỏ qua (PAUSED, RESUMED...) */
     if (xCtrl.eState != CTRL_STATE_MENU_BUSY) {
         return;
     }
 
     switch (pxEvent->eType) {
-    case AS608_EVT_INDEX_READY:
+    case AS608_EVT_INDEX_READY: /* Đã có danh sách ID: đếm và hiện danh sách */
         if (xCtrl.xWaitIndex == pdFALSE) {
             break;
         }
@@ -406,21 +522,24 @@ void vCtrlHandleMenuEvent(const AS608_Event *pxEvent)
         vCtrlLine(4, "ANH XAU - DAT LAI");
         break;
 
-    case AS608_EVT_ENROLL_OK:
+    case AS608_EVT_ENROLL_OK: /* Đăng ký vân tay xong */
         if (xCtrl.eMenuItem == CTRL_ITEM_ADD) {
             xCtrl.usMenuId = pxEvent->usId;
             xCtrl.usSensorCount++;
             vCtrlShowStatus();
+            /* Hết chỗ lưu PIN: không nhận thêm người */
             if (xCtrl.usMenuId >= FLASH_STORE_MAX_PIN) {
                 prvMenuUndoAdd();
                 return;
             }
             xTaskBuzzerPlay(BUZZER_SOUND_BEEP, 0);
+            /* Có vân tay rồi, tiếp tục đặt PIN */
             xCtrl.eState      = CTRL_STATE_MENU_PIN;
             xCtrl.ucPinLen    = 0U;
             xCtrl.xStateSince = xTaskGetTickCount();
             vCtrlShowMenu();
         } else {
+            /* ID này trước đó chỉ có PIN nên số mẫu tăng thêm 1 */
             if (pxEvent->usId < AS608_MAX_ID &&
                 xTaskAS608HasId(pxEvent->usId) == pdFALSE) {
                 xCtrl.usSensorCount++;
@@ -469,13 +588,15 @@ void vCtrlHandleMenuEvent(const AS608_Event *pxEvent)
         vCtrlLine(2, "KHONG CO TRONG MAY");
         break;
 
-    case AS608_EVT_DELETED:
+    case AS608_EVT_DELETED: /* Đã xóa vân tay: tiếp tục xóa PIN */
+        /* Chỉ giảm số mẫu khi ID đó thật sự có vân tay */
         if (xCtrl.eMenuItem == CTRL_ITEM_UNDO_ADD || xTaskAS608HasId(pxEvent->usId) == pdTRUE) {
             if (xCtrl.usSensorCount > 0U) {
                 xCtrl.usSensorCount--;
             }
         }
         vCtrlShowStatus();
+        /* Hủy thêm người: chưa có PIN nên không phải xóa */
         if (xCtrl.eMenuItem == CTRL_ITEM_UNDO_ADD) {
             vCtrlMenuDone();
             vCtrlLine(2, (xCtrl.usMenuId >= FLASH_STORE_MAX_PIN) ? "DA DU 32 NGUOI" : "DA HUY THEM NGUOI");
@@ -519,6 +640,12 @@ void vCtrlHandleMenuEvent(const AS608_Event *pxEvent)
     }
 }
 
+/**
+  * @brief  Kết thúc 1 việc, về trạng thái menu chính nhưng chưa vẽ menu.
+  * @note   Bên gọi ghi kết quả lên dòng 2. Menu hiện lại sau CTRL_MSG_MS hoặc khi bấm phím.
+  * @param  None
+  * @retval None
+  */
 void vCtrlMenuDone(void)
 {
     xCtrl.eState      = CTRL_STATE_MENU_MAIN;
@@ -532,6 +659,11 @@ void vCtrlMenuDone(void)
     vCtrlShowTemp();
 }
 
+/**
+  * @brief  Hướng dẫn người dùng theo từng bước đăng ký vân tay.
+  * @param  pxEvent: sự kiện AS608_EVT_ENROLL_STEP.
+  * @retval None
+  */
 static void prvMenuStep(const AS608_Event *pxEvent)
 {
     xTaskBuzzerPlay(BUZZER_SOUND_BEEP, 0);

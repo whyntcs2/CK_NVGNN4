@@ -1,17 +1,40 @@
+/**
+  ******************************************************************************
+  * @file    oled.c
+  * @brief   Driver OLED SSD1306 128x64: khởi tạo, font chữ 5x7 và vẽ từng dòng.
+  *          Khi gửi lỗi thì gỡ kẹt bus I2C rồi gửi lại 1 lần.
+  ******************************************************************************
+  */
+
+/* Includes ------------------------------------------------------------------*/
 #include "oled.h"
 #include "i2c.h"
 
-#define OLED_CTRL_COMMAND        0x00U
-#define OLED_CTRL_DATA           0x40U
-#define OLED_WIDTH               128U
+/* Private define ------------------------------------------------------------*/
+#define OLED_CTRL_COMMAND        0x00U /*!< Byte điều khiển: các byte sau là lệnh */
+#define OLED_CTRL_DATA           0x40U /*!< Byte điều khiển: các byte sau là dữ liệu ảnh */
+#define OLED_WIDTH               128U  /*!< Số cột của màn hình */
 
-static uint8_t ucBuf[1U + OLED_WIDTH];
+/* Private variables ---------------------------------------------------------*/
+static uint8_t ucBuf[1U + OLED_WIDTH]; /*!< Byte điều khiển và dữ liệu của 1 dòng */
 
+/* Private functions ---------------------------------------------------------*/
+/**
+  * @brief  Gửi 1 chuỗi byte đến OLED.
+  * @param  data: dữ liệu, byte đầu là byte điều khiển
+  * @param  len: số byte cần gửi.
+  * @retval 1 nếu thành công, 0 nếu lỗi.
+  */
 static uint8_t oled_send(const uint8_t *data, uint16_t len)
 {
     return (uint8_t)(i2c_write(OLED_I2C_ADDRESS, data, len) == I2C_OK);
 }
 
+/**
+  * @brief  Lấy hình của 1 ký tự: 5 cột, mỗi cột 7 điểm, bit 0 ở trên cùng.
+  * @param  c: ký tự cần vẽ, chữ thường được đổi thành chữ hoa.
+  * @retval Mảng 5 byte, ký tự không hỗ trợ trả về khoảng trắng.
+  */
 static const uint8_t *font(char c)
 {
     static const uint8_t blank[5] = {0,0,0,0,0};
@@ -58,12 +81,24 @@ static const uint8_t *font(char c)
     return blank;
 }
 
+/**
+  * @brief  Đặt vị trí ghi về cột 0 của 1 dòng.
+  * @param  page: dòng (page) từ 0 đến 7.
+  * @retval 1 nếu thành công, 0 nếu lỗi.
+  */
 static uint8_t oled_set_page(uint8_t page)
 {
     const uint8_t cmd[4] = {OLED_CTRL_COMMAND, (uint8_t)(0xB0U | page), 0x00U, 0x10U};
     return oled_send(cmd, sizeof(cmd));
 }
 
+/**
+  * @brief  Vẽ 1 dòng chữ, không thử lại khi lỗi.
+  * @param  page: dòng từ 0 đến 7
+  * @param  text: chuỗi cần vẽ, tối đa 21 ký tự
+  * @param  inverse: 1: chữ tối trên nền sáng.
+  * @retval 1 nếu thành công, 0 nếu lỗi.
+  */
 static uint8_t oled_line_once(uint8_t page, const char *text, uint8_t inverse)
 {
     static const uint8_t blank[5] = {0,0,0,0,0};
@@ -75,9 +110,9 @@ static uint8_t oled_line_once(uint8_t page, const char *text, uint8_t inverse)
 
     ucBuf[n++] = OLED_CTRL_DATA;
     for (i = 0U; i < 21U; ++i) {
-        columns = (*text != '\0') ? font(*text++) : blank;
+        columns = (*text != '\0') ? font(*text++) : blank; /* Hết chuỗi thì vẽ khoảng trắng để xóa chữ cũ */
         for (col = 0U; col < 6U; ++col) {
-            value = (col < 5U) ? columns[col] : 0x00U;
+            value = (col < 5U) ? columns[col] : 0x00U; /* Cột thứ 6 là khoảng cách giữa 2 ký tự */
             if (inverse) {
                 value = (uint8_t)(value ^ 0x7FU);
             }
@@ -87,6 +122,11 @@ static uint8_t oled_line_once(uint8_t page, const char *text, uint8_t inverse)
     return (uint8_t)(oled_set_page(page) && oled_send(ucBuf, n));
 }
 
+/**
+  * @brief  Xóa trắng 1 dòng, không thử lại khi lỗi.
+  * @param  page: dòng từ 0 đến 7.
+  * @retval 1 nếu thành công, 0 nếu lỗi.
+  */
 static uint8_t oled_clear_page(uint8_t page)
 {
     uint16_t col;
@@ -98,6 +138,14 @@ static uint8_t oled_clear_page(uint8_t page)
     return (uint8_t)(oled_set_page(page) && oled_send(ucBuf, 1U + OLED_WIDTH));
 }
 
+/* Exported functions --------------------------------------------------------*/
+/**
+  * @brief  Vẽ 1 dòng chữ, lỗi thì gỡ kẹt bus và vẽ lại 1 lần.
+  * @param  page: dòng từ 0 đến 7
+  * @param  text: chuỗi cần vẽ, tối đa 21 ký tự
+  * @param  inverse: 1: chữ tối trên nền sáng.
+  * @retval None
+  */
 void oled_write_line(uint8_t page, const char *text, uint8_t inverse)
 {
     if (!oled_line_once(page, text, inverse)) {
@@ -106,6 +154,11 @@ void oled_write_line(uint8_t page, const char *text, uint8_t inverse)
     }
 }
 
+/**
+  * @brief  Xóa toàn bộ màn hình.
+  * @param  None
+  * @retval None
+  */
 void oled_clear(void)
 {
     uint8_t page;
@@ -117,24 +170,30 @@ void oled_clear(void)
     }
 }
 
+/**
+  * @brief  Khởi tạo I2C và SSD1306, xóa màn hình rồi bật hiển thị.
+  * @param  None
+  * @retval None
+  */
 void oled_init(void)
 {
     i2c_init(100000U);
 
+    /* Chuỗi lệnh khởi tạo theo datasheet SSD1306 */
     static const uint8_t init_cmds[] = {
         OLED_CTRL_COMMAND,
-        0xAEU,
-        0xD5U, 0x80U,
-        0xA8U, 0x3FU,
-        0xD3U, 0x00U,
-        0x40U, 0x8DU, 0x14U,
-        0x20U, 0x02U,
-        0xA1U, 0xC8U,
-        0xDAU, 0x12U,
-        0x81U, 0x7FU,
-        0xD9U, 0xF1U,
-        0xDBU, 0x40U,
-        0xA4U, 0xA6U
+        0xAEU,               /* Tắt hiển thị trong lúc cấu hình */
+        0xD5U, 0x80U,        /* Tần số dao động */
+        0xA8U, 0x3FU,        /* 64 hàng */
+        0xD3U, 0x00U,        /* Không dịch dọc */
+        0x40U, 0x8DU, 0x14U, /* Hàng bắt đầu 0, bật mạch bơm áp */
+        0x20U, 0x02U,        /* Chế độ địa chỉ theo trang */
+        0xA1U, 0xC8U,        /* Đảo chiều ngang và dọc cho đúng hướng lắp */
+        0xDAU, 0x12U,        /* Cấu hình chân COM */
+        0x81U, 0x7FU,        /* Độ tương phản */
+        0xD9U, 0xF1U,        /* Thời gian nạp trước */
+        0xDBU, 0x40U,        /* Mức điện áp VCOMH */
+        0xA4U, 0xA6U         /* Hiển thị theo RAM, không đảo màu */
     };
     static const uint8_t display_on[] = {OLED_CTRL_COMMAND, 0xAFU};
 

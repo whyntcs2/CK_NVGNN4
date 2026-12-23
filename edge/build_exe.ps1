@@ -1,16 +1,27 @@
+# ******************************************************************************
+# @file    build_exe.ps1
+# @brief   Dong goi Edge thanh 1 file LockScope.exe bang PyInstaller.
+#          Cach dung: .\build_exe.ps1   (can cai truoc: python -m pip install pyinstaller)
+#          File .exe doc config.ini nam cung thu muc voi no.
+# ******************************************************************************
+
+# Gap loi thi dung ngay
 $ErrorActionPreference = "Stop"
 
+# Kiem tra da cai PyInstaller chua
 python -m PyInstaller --version 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Chua cai PyInstaller. Hay chay: python -m pip install pyinstaller"
     exit 1
 }
 
+# File .spec va file trung gian nam trong thu muc build, xoa sau khi xong
 $buildDir = Join-Path $PSScriptRoot "build"
 New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 $specPath = Join-Path $buildDir "LockScope.spec"
 $env:LOCKSCOPE_EDGE_DIR = $PSScriptRoot
 
+# Tao file .spec: danh sach file can dong goi va cach tao .exe
 @'
 import os
 import sys
@@ -61,6 +72,7 @@ exe = EXE(
 )
 '@ | Set-Content -Path $specPath -Encoding UTF8
 
+# Build, du thanh cong hay loi cung xoa thu muc build
 try {
     python -m PyInstaller --clean --noconfirm --distpath $PSScriptRoot --workpath $buildDir $specPath
     if ($LASTEXITCODE -ne 0) {

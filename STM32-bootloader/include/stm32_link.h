@@ -1,9 +1,19 @@
+/**
+  ******************************************************************************
+  * @file    stm32_link.h
+  * @brief   Khai báo phần giao tiếp UART với STM32 khi chạy bình thường.
+  ******************************************************************************
+  */
+
+/* Define to prevent recursive inclusion -------------------------------------*/
 #ifndef STM32_LINK_H
 #define STM32_LINK_H
 
+/* Includes ------------------------------------------------------------------*/
 #include <stdint.h>
 #include "cloud.h"
 
+/* Exported functions --------------------------------------------------------*/
 void     link_init(void);
 void     link_poll(void);
 uint8_t  link_stm32_alive(void);
@@ -22,4 +32,4 @@ uint16_t link_send_ota_prepare(uint32_t ulSize, uint32_t ulCrc);
 void     link_send_ota_abort(uint16_t usSeq);
 int      link_take_ota_reply(uint8_t *pucType, uint16_t *pusSeq);
 
-#endif
+#endif /* STM32_LINK_H */

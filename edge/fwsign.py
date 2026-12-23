@@ -1,5 +1,16 @@
-"""Sign and Heatshrink-compress STM32 firmware into .sfw OTA packages."""
+"""
+******************************************************************************
+@file    fwsign.py
+@brief   Nén và ký firmware STM32 thành gói .sfw để nạp qua WiFi.
+         Bố cục gói (số nhiều byte theo thứ tự little-endian):
+           "DLFW" (4) | định dạng (1) | window (1) | lookahead (1) | dư (1) | version (4)
+           | kích thước gốc (4) | kích thước nén (4) | SHA-256 của bản gốc (32)
+           | chữ ký ECDSA P-256 (64) | firmware nén heatshrink
+         ESP32 kiểm tra gói này trong STM32-bootloader/src/ota.cpp.
+******************************************************************************
+"""
 
+# Imports ---------------------------------------------------------------------
 import hashlib
 from pathlib import Path
 import secrets
@@ -10,16 +21,27 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-MAGIC = b"DLFW"
-FORMAT = 1
-WINDOW = 10
-LOOKAHEAD = 4
-SIGNED = 52
-HEADER = SIGNED + 64
-APP_MAX = 59 * 1024
+# Exported constants ----------------------------------------------------------
+MAGIC = b"DLFW"       # Dấu nhận biết gói .sfw
+FORMAT = 1            # Version của định dạng gói
+WINDOW = 10           # Cửa sổ tìm kiếm 2^10 = 1024 byte
+LOOKAHEAD = 4         # Đoạn lặp dài nhất 2^4 = 16 byte
+SIGNED = 52           # Số byte đầu gói được ký
+HEADER = SIGNED + 64  # Phần đầu gói gồm cả chữ ký
+APP_MAX = 59 * 1024   # Vùng flash dành cho firmware, các trang sau dùng để lưu dữ liệu
 
 
+# Exported functions ----------------------------------------------------------
 def heatshrink_encode(data: bytes, window_bits: int = WINDOW, lookahead_bits: int = LOOKAHEAD) -> bytes:
+    """
+    @brief  Nén dữ liệu theo định dạng heatshrink (LZSS).
+    @note   Đoạn lặp lại được thay bằng (khoảng cách, độ dài): bit 0 | khoảng cách - 1 | độ dài - 1.
+            Byte không lặp được giữ nguyên: bit 1 | 8 bit dữ liệu.
+    @param  data: dữ liệu gốc
+    @param  window_bits: số bit của cửa sổ tìm kiếm
+    @param  lookahead_bits: số bit của độ dài đoạn lặp.
+    @retval Dữ liệu đã nén.
+    """
     if not (4 <= window_bits <= 15) or not (3 <= lookahead_bits < window_bits):
         raise ValueError("tham so heatshrink khong hop le")
     n = len(data)
@@ -33,6 +55,12 @@ def heatshrink_encode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
     bit_cnt = 0
 
     def write_bits(val: int, count: int) -> None:
+        """
+        @brief  Ghi các bit vào kết quả, bit cao trước.
+        @param  val: giá trị cần ghi
+        @param  count: số bit cần ghi.
+        @retval None
+        """
         nonlocal bit_buf, bit_cnt
         for shift in range(count - 1, -1, -1):
             bit_buf = (bit_buf << 1) | ((val >> shift) & 1)
@@ -50,6 +78,7 @@ def heatshrink_encode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
         best_off = 0
         avail = min(max_len, n - pos)
         if avail >= 2:
+            # Tìm từ vị trí gần nhất trở về trước, thử tối đa 64 vị trí để không quá chậm
             min_pos = max(0, pos - win_size)
             key = (data[pos] << 8) | data[pos + 1]
             cands = table[key]
@@ -57,6 +86,7 @@ def heatshrink_encode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
             for idx in range(len(cands) - 1, -1, -1):
                 cand = cands[idx]
                 if cand < min_pos:
+                    # Các vị trí này đã ra ngoài cửa sổ, sau này cũng không dùng
                     del cands[: idx + 1]
                     break
                 mlen = 2
@@ -72,6 +102,7 @@ def heatshrink_encode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
                     break
 
         if best_len >= 2:
+            # Có đoạn lặp
             write_bits(0, 1)
             write_bits(best_off - 1, window_bits)
             write_bits(best_len - 1, lookahead_bits)
@@ -80,6 +111,7 @@ def heatshrink_encode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
                 table[(data[p] << 8) | data[p + 1]].append(p)
             pos = end
         else:
+            # Không có đoạn lặp
             write_bits(1, 1)
             write_bits(data[pos], 8)
             if pos + 1 < n:
@@ -87,11 +119,19 @@ def heatshrink_encode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
             pos += 1
 
     if bit_cnt > 0:
+        # Thêm bit 0 cho đủ byte cuối
         out.append(bit_buf << (8 - bit_cnt))
     return bytes(out)
 
 
 def heatshrink_decode(data: bytes, window_bits: int = WINDOW, lookahead_bits: int = LOOKAHEAD) -> bytes:
+    """
+    @brief  Giải nén dữ liệu heatshrink, dùng để kiểm tra kết quả nén.
+    @param  data: dữ liệu đã nén
+    @param  window_bits: số bit của cửa sổ tìm kiếm
+    @param  lookahead_bits: số bit của độ dài đoạn lặp.
+    @retval Dữ liệu gốc.
+    """
     if not (4 <= window_bits <= 15) or not (3 <= lookahead_bits < window_bits):
         raise ValueError("tham so heatshrink khong hop le")
 
@@ -99,6 +139,11 @@ def heatshrink_decode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
     bit_pos = 0
 
     def get_bits(count: int) -> int | None:
+        """
+        @brief  Đọc các bit tiếp theo, bit cao trước.
+        @param  count: số bit cần đọc.
+        @retval Giá trị đọc được, None nếu không còn đủ bit.
+        """
         nonlocal bit_pos
         if bit_pos + count > total_bits:
             return None
@@ -111,7 +156,7 @@ def heatshrink_decode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
         return val
 
     win_mask = (1 << window_bits) - 1
-    window = bytearray(1 << window_bits)
+    window = bytearray(1 << window_bits)  # Bộ đệm vòng chứa các byte vừa giải nén
     head = 0
     out = bytearray()
 
@@ -119,7 +164,7 @@ def heatshrink_decode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
         tag = get_bits(1)
         if tag is None:
             break
-        if tag == 1:
+        if tag == 1:  # Byte giữ nguyên
             byte = get_bits(8)
             if byte is None:
                 break
@@ -127,6 +172,7 @@ def heatshrink_decode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
             head += 1
             out.append(byte)
         else:
+            # Đoạn lặp: đọc khoảng cách rồi đến độ dài
             if window_bits > 8:
                 msb = get_bits(window_bits - 8)
                 if msb is None:
@@ -153,6 +199,7 @@ def heatshrink_decode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
                     break
             neg_offset = index + 1
             length = count + 1
+            # Chép lại đoạn đã giải nén trước đó
             for _ in range(length):
                 c = window[(head - neg_offset) & win_mask]
                 out.append(c)
@@ -162,6 +209,11 @@ def heatshrink_decode(data: bytes, window_bits: int = WINDOW, lookahead_bits: in
 
 
 def read_version(text: str) -> int:
+    """
+    @brief  Đọc COMM_FIRMWARE_VERSION trong comm_config.h.
+    @param  text: nội dung file comm_config.h.
+    @retval Version firmware, báo ValueError nếu không tìm thấy.
+    """
     for line in text.splitlines():
         if line.lstrip().startswith("#define COMM_FIRMWARE_VERSION"):
             parts = line.split()
@@ -179,6 +231,11 @@ def read_version(text: str) -> int:
 
 
 def load_key(path: str | Path) -> ec.EllipticCurvePrivateKey:
+    """
+    @brief  Đọc khóa bí mật dùng để ký.
+    @param  path: đường dẫn file khóa, nội dung là 64 ký tự hex.
+    @retval Khóa bí mật ECDSA P-256.
+    """
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
@@ -198,6 +255,11 @@ def load_key(path: str | Path) -> ec.EllipticCurvePrivateKey:
 
 
 def pubkey_header(key: ec.EllipticCurvePrivateKey) -> str:
+    """
+    @brief  Tạo nội dung file fw_pubkey.h chứa khóa công khai cho ESP32.
+    @param  key: khóa bí mật.
+    @retval Nội dung file header C.
+    """
     point = key.public_key().public_bytes(
         serialization.Encoding.X962,
         serialization.PublicFormat.UncompressedPoint,
@@ -216,6 +278,13 @@ def pubkey_header(key: ec.EllipticCurvePrivateKey) -> str:
 
 
 def package(key: ec.EllipticCurvePrivateKey, fw: bytes, version: int) -> bytes:
+    """
+    @brief  Tạo gói .sfw từ file firmware.
+    @param  key: khóa bí mật
+    @param  fw: nội dung file .bin
+    @param  version: version của firmware.
+    @retval Nội dung gói .sfw.
+    """
     if len(fw) < 8 or len(fw) > APP_MAX:
         raise ValueError(f"firmware {len(fw)} byte, phai tu 8 den {APP_MAX}")
     comp = heatshrink_encode(fw, WINDOW, LOOKAHEAD)
@@ -225,13 +294,21 @@ def package(key: ec.EllipticCurvePrivateKey, fw: bytes, version: int) -> bytes:
     hdr.extend(struct.pack("<III", version, len(fw), len(comp)))
     hdr.extend(hashlib.sha256(fw).digest())
     assert len(hdr) == SIGNED
+    # Ký phần đầu gói. SHA-256 của firmware nằm trong đó nên firmware cũng được bảo vệ
     der_sig = key.sign(bytes(hdr), ec.ECDSA(hashes.SHA256()))
+    # Đổi chữ ký từ dạng DER sang R
+    # S, mỗi số 32 byte
     r, s = decode_dss_signature(der_sig)
     raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
     return bytes(hdr) + raw_sig + comp
 
 
 def run(args: list[str]) -> None:
+    """
+    @brief  Chạy lệnh keygen (tạo khóa) hoặc sign (ký firmware).
+    @param  args: các tham số trên dòng lệnh.
+    @retval None
+    """
     if len(args) == 3 and args[0] == "keygen":
         _, key_out, header_out = args
         key_path = Path(key_out)
@@ -278,6 +355,11 @@ def run(args: list[str]) -> None:
 
 
 def main() -> int:
+    """
+    @brief  Điểm bắt đầu khi chạy từ dòng lệnh.
+    @param  None
+    @retval 0 nếu thành công, 1 nếu lỗi.
+    """
     try:
         run(sys.argv[1:])
         return 0

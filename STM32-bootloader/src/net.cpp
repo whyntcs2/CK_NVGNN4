@@ -1,12 +1,27 @@
+/**
+  ******************************************************************************
+  * @file    net.cpp
+  * @brief   Kết nối WiFi và đồng bộ giờ qua NTP.
+  ******************************************************************************
+  */
+
+/* Includes ------------------------------------------------------------------*/
 #include <Arduino.h>
 #include <WiFi.h>
 #include <time.h>
 #include "net.h"
 #include "config.h"
 
-static uint8_t ucLastWifi = 0xFF;
-static uint8_t ucTimeShown = 0;
+/* Private variables ---------------------------------------------------------*/
+static uint8_t ucLastWifi = 0xFF; /*!< Trạng thái WiFi lần trước, 0xFF: chưa biết */
+static uint8_t ucTimeShown = 0;   /*!< 1: đã in thông báo có giờ */
 
+/* Exported functions --------------------------------------------------------*/
+/**
+  * @brief  Bắt đầu kết nối WiFi và cấu hình NTP. Không chờ kết nối xong.
+  * @param  None
+  * @retval None
+  */
 void net_init(void)
 {
     WiFi.mode(WIFI_STA);
@@ -15,10 +30,15 @@ void net_init(void)
 #if WIFI_LOW_TX_POWER
     WiFi.setTxPower(WIFI_POWER_8_5dBm);
 #endif
-    configTime(0, 0, NTP_SERVER_1, NTP_SERVER_2);
+    configTime(0, 0, NTP_SERVER_1, NTP_SERVER_2); /* Dùng giờ UTC, chỉ cộng múi giờ khi hiển thị */
     Serial.printf("[NET] Dang ket noi WiFi \"%s\"...\n", WIFI_SSID);
 }
 
+/**
+  * @brief  In ra Serial khi trạng thái WiFi thay đổi hoặc vừa có giờ.
+  * @param  None
+  * @retval None
+  */
 void net_poll(void)
 {
     uint8_t ucNow = net_wifi_ok();
@@ -38,17 +58,33 @@ void net_poll(void)
     }
 }
 
+/**
+  * @brief  Kiểm tra kết nối WiFi.
+  * @param  None
+  * @retval 1 nếu đang kết nối, 0 nếu không.
+  */
 uint8_t net_wifi_ok(void)
 {
     return (WiFi.status() == WL_CONNECTED) ? 1 : 0;
 }
 
+/**
+  * @brief  Lấy giờ UTC hiện tại.
+  * @param  None
+  * @retval Số giây tính từ 01/01/1970, 0 nếu chưa đồng bộ giờ.
+  */
 uint32_t net_epoch(void)
 {
     time_t t = time(NULL);
     return (t >= (time_t)EPOCH_VALID_MIN) ? (uint32_t)t : 0;
 }
 
+/**
+  * @brief  Lấy địa chỉ IP dạng chuỗi.
+  * @param  pcOut: bộ đệm nhận chuỗi, rỗng nếu không có WiFi
+  * @param  uxCap: kích thước bộ đệm.
+  * @retval None
+  */
 void net_ip(char *pcOut, size_t uxCap)
 {
     if (uxCap == 0U) {

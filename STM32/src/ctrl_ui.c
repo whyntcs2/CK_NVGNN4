@@ -1,5 +1,22 @@
+/**
+  ******************************************************************************
+  * @file    ctrl_ui.c
+  * @brief   Phần hiển thị của task điều khiển: ghép chuỗi và vẽ từng màn hình.
+  *          Dòng 0-1: tiêu đề cố định, dòng 2-6: nội dung, dòng 7: trạng thái kết nối.
+  ******************************************************************************
+  */
+
+/* Includes ------------------------------------------------------------------*/
 #include "ctrl_internal.h"
 
+/* Private functions ---------------------------------------------------------*/
+/**
+  * @brief  Nối chuỗi vào bộ đệm của 1 dòng, tối đa OLED_LINE_LEN ký tự.
+  * @param  pcBuf: bộ đệm của dòng
+  * @param  ucLen: độ dài hiện tại
+  * @param  pcText: chuỗi cần nối.
+  * @retval Độ dài mới (chưa thêm '\0').
+  */
 uint8_t ucCtrlAppendText(char *pcBuf, uint8_t ucLen, const char *pcText)
 {
     while (*pcText != '\0' && ucLen < OLED_LINE_LEN) {
@@ -8,11 +25,19 @@ uint8_t ucCtrlAppendText(char *pcBuf, uint8_t ucLen, const char *pcText)
     return ucLen;
 }
 
+/**
+  * @brief  Nối 1 số nguyên dương vào bộ đệm của 1 dòng.
+  * @param  pcBuf: bộ đệm của dòng
+  * @param  ucLen: độ dài hiện tại
+  * @param  usNumber: số cần nối.
+  * @retval Độ dài mới (chưa thêm '\0').
+  */
 uint8_t ucCtrlAppendNumber(char *pcBuf, uint8_t ucLen, uint16_t usNumber)
 {
     char    cDigits[6];
     uint8_t ucDigits = 0U;
 
+    /* Tách chữ số từ hàng đơn vị, sau đó ghi theo thứ tự ngược lại */
     do {
         cDigits[ucDigits++] = (char)('0' + (usNumber % 10U));
         usNumber = (uint16_t)(usNumber / 10U);
@@ -23,11 +48,25 @@ uint8_t ucCtrlAppendNumber(char *pcBuf, uint8_t ucLen, uint16_t usNumber)
     return ucLen;
 }
 
+/**
+  * @brief  Gửi 1 dòng chữ cho task OLED.
+  * @param  ucLine: dòng từ 0 đến 7
+  * @param  pcText: nội dung, chuỗi rỗng để xóa dòng.
+  * @retval None
+  */
 void vCtrlLine(uint8_t ucLine, const char *pcText)
 {
     xTaskOledPrint(ucLine, 0, pcText, CTRL_OLED_WAIT_MS / portTICK_RATE_MS);
 }
 
+/**
+  * @brief  Hiện 1 dòng dạng <chuỗi đầu><số><chuỗi cuối>.
+  * @param  ucLine: dòng từ 0 đến 7
+  * @param  pcPrefix: chuỗi đứng trước số
+  * @param  usNumber: số cần hiện
+  * @param  pcSuffix: chuỗi đứng sau số.
+  * @retval None
+  */
 void vCtrlLineNumber(uint8_t ucLine, const char *pcPrefix, uint16_t usNumber, const char *pcSuffix)
 {
     char    cBuf[OLED_LINE_LEN + 1];
@@ -40,6 +79,13 @@ void vCtrlLineNumber(uint8_t ucLine, const char *pcPrefix, uint16_t usNumber, co
     vCtrlLine(ucLine, cBuf);
 }
 
+/**
+  * @brief  Hiện PIN đang gõ dạng "**--", không lộ phím đã bấm.
+  * @param  ucLine: dòng từ 0 đến 7
+  * @param  pcPrefix: chuỗi đứng trước PIN
+  * @param  ucLen: số phím đã gõ.
+  * @retval None
+  */
 void vCtrlShowMask(uint8_t ucLine, const char *pcPrefix, uint8_t ucLen)
 {
     char    cBuf[OLED_LINE_LEN + 1];
@@ -56,6 +102,11 @@ void vCtrlShowMask(uint8_t ucLine, const char *pcPrefix, uint8_t ucLen)
     vCtrlLine(ucLine, cBuf);
 }
 
+/**
+  * @brief  Vẽ dòng 7: kết nối ESP32 / WiFi và tình trạng cảm biến.
+  * @param  None
+  * @retval None
+  */
 void vCtrlShowStatus(void)
 {
     char    cBuf[OLED_LINE_LEN + 1];
@@ -81,6 +132,12 @@ void vCtrlShowStatus(void)
     vCtrlLine(7, cBuf);
 }
 
+/**
+  * @brief  Hiện tên người dùng, chưa có tên thì hiện "ID n".
+  * @param  ucLine: dòng từ 0 đến 7
+  * @param  usId: ID người dùng.
+  * @retval None
+  */
 void vCtrlShowWho(uint8_t ucLine, uint16_t usId)
 {
     char cName[COMM_NAME_MAX + 1];
@@ -92,12 +149,23 @@ void vCtrlShowWho(uint8_t ucLine, uint16_t usId)
     }
 }
 
+/**
+  * @brief  Đánh dấu nội dung vừa vẽ là thông báo tạm.
+  * @note   Sau CTRL_MSG_MS, prvCheckTimers() sẽ vẽ lại màn hình chính.
+  * @param  None
+  * @retval None
+  */
 void vCtrlShowTemp(void)
 {
     xCtrl.xRedrawSince   = xTaskGetTickCount();
     xCtrl.xRedrawPending = pdTRUE;
 }
 
+/**
+  * @brief  Hiện thời gian khóa còn lại dạng "CON m:ss".
+  * @param  usSeconds: số giây còn lại.
+  * @retval None
+  */
 void vCtrlShowCountdown(uint16_t usSeconds)
 {
     char cBuf[12];
@@ -112,22 +180,34 @@ void vCtrlShowCountdown(uint16_t usSeconds)
     vCtrlLine(3, cBuf);
 }
 
+/**
+  * @brief  Hiện số giây còn lại đến khi quét vân tay trở lại.
+  * @param  None
+  * @retval None
+  */
 void vCtrlShowResumeLeft(void)
 {
     TickType_t xSecond = (TickType_t)(1000U / portTICK_RATE_MS);
     uint16_t   usLeft  = (uint16_t)((xCtrlTicksLeft(xCtrl.xStateSince, CTRL_RESUME_MS, xTaskGetTickCount()) +
                                      xSecond - 1U) / xSecond);
 
+    /* Chỉ vẽ khi số giây thay đổi để không làm đầy hàng đợi OLED */
     if (usLeft != xCtrl.usLockShownSec) {
         xCtrl.usLockShownSec = usLeft;
         vCtrlLineNumber(4, "VAN TAY BAT LAI: ", usLeft, "S");
     }
 }
 
+/**
+  * @brief  Vẽ màn hình khóa tạm.
+  * @param  None
+  * @retval None
+  */
 void vCtrlShowLock(void)
 {
     vCtrlLine(2, "HE THONG TAM KHOA");
     vCtrlShowCountdown(usCtrlLockSecondsLeft());
+    /* Hết lượt nhập PIN admin: chỉ còn cách chờ hết thời gian khóa */
     if (xCtrl.ucAdminFail >= CTRL_MAX_ADMIN_FAIL) {
         vCtrlLine(4, "DA KHOA BAN PHIM");
         vCtrlLine(5, "CHO HET THOI GIAN");
@@ -143,6 +223,11 @@ void vCtrlShowLock(void)
     vCtrlLine(6, "C: XOA");
 }
 
+/**
+  * @brief  Vẽ màn hình nhập PIN mở cửa.
+  * @param  None
+  * @retval None
+  */
 void vCtrlShowPinEntry(void)
 {
     vCtrlLine(2, "NHAP PIN 4 SO");
@@ -156,6 +241,11 @@ void vCtrlShowPinEntry(void)
     vCtrlLine(6, "C:XOA B:THOAT D:MENU");
 }
 
+/**
+  * @brief  Vẽ màn hình ứng với trạng thái menu hiện tại.
+  * @param  None
+  * @retval None
+  */
 void vCtrlShowMenu(void)
 {
     switch (xCtrl.eState) {
@@ -221,6 +311,7 @@ void vCtrlShowMenu(void)
         }
         vCtrlLine(4, "");
         vCtrlLine(5, "");
+        /* Việc xóa và đọc danh sách không hủy được */
         vCtrlLine(6, (xCtrl.xWaitIndex == pdTRUE || xCtrl.eMenuItem == CTRL_ITEM_DELETE ||
                     xCtrl.eMenuItem == CTRL_ITEM_UNDO_ADD) ? "" : "B: HUY");
         break;
@@ -230,6 +321,11 @@ void vCtrlShowMenu(void)
     }
 }
 
+/**
+  * @brief  Vẽ danh sách ID: tiêu đề, 3 ID và hướng dẫn phím.
+  * @param  None
+  * @retval None
+  */
 void vCtrlShowList(void)
 {
     char     cBuf[OLED_LINE_LEN + 1];
@@ -251,15 +347,18 @@ void vCtrlShowList(void)
     vCtrlLine(2, cBuf);
 
     for (ucRow = 0U; ucRow < CTRL_LIST_ROWS; ucRow++) {
+        /* Hết danh sách: xóa dòng thừa */
         if (xCtrlListIdAt((uint16_t)(xCtrl.usListTop + ucRow), &usId) != pdTRUE) {
             vCtrlLine((uint8_t)(3U + ucRow), "");
             continue;
         }
         ucLen = ucCtrlAppendText(cBuf, 0, ((uint16_t)(xCtrl.usListTop + ucRow) == xCtrl.usListPos) ? "> ID " : "  ID ");
         ucLen = ucCtrlAppendNumber(cBuf, ucLen, usId);
+        /* Canh cột trạng thái PIN */
         while (ucLen < 10U) {
             cBuf[ucLen++] = ' ';
         }
+        /* ID từ 32 trở lên không có chỗ lưu PIN */
         if (usId >= FLASH_STORE_MAX_PIN) {
             ucLen = ucCtrlAppendText(cBuf, ucLen, "-");
         } else if (xCtrl.cPins[usId][0] != FLASH_STORE_PIN_EMPTY) {
@@ -273,6 +372,11 @@ void vCtrlShowList(void)
     vCtrlLine(6, "A/B:CUON #:OK C:LAI");
 }
 
+/**
+  * @brief  Vẽ màn hình chính của trạng thái hiện tại.
+  * @param  None
+  * @retval None
+  */
 void vCtrlShowState(void)
 {
     if (xCtrl.eState == CTRL_STATE_OTA) {
@@ -288,7 +392,7 @@ void vCtrlShowState(void)
         return;
     }
     if (xCtrl.eState == CTRL_STATE_LOCKED) {
-        xCtrl.usLockShownSec = 0xFFFFU;
+        xCtrl.usLockShownSec = 0xFFFFU; /* Buộc vẽ lại số giây */
         vCtrlShowLock();
         return;
     }
@@ -312,6 +416,12 @@ void vCtrlShowState(void)
     vCtrlLine(6, "*: NHAP PIN  D: MENU");
 }
 
+/**
+  * @brief  Hiện heap và stack còn trống (phím 0 ở menu chính).
+  * @note   Heap tính bằng byte, stack tính bằng word (4 byte).
+  * @param  None
+  * @retval None
+  */
 void vCtrlShowDiag(void)
 {
     char         cBuf[OLED_LINE_LEN + 1];
@@ -340,6 +450,15 @@ void vCtrlShowDiag(void)
 }
 
 #ifdef COMM_BENCH
+
+/**
+  * @brief  Hiện 1 dòng kết quả đo: tên, số byte và thời gian.
+  * @param  ucLine: dòng từ 0 đến 7
+  * @param  pcName: tên cách đóng gói
+  * @param  usBytes: số byte
+  * @param  usUs10: thời gian, đơn vị 0,1 us.
+  * @retval None
+  */
 static void prvBenchLine(uint8_t ucLine, const char *pcName, uint16_t usBytes, uint16_t usUs10)
 {
     char    cBuf[OLED_LINE_LEN + 1];
@@ -356,6 +475,11 @@ static void prvBenchLine(uint8_t ucLine, const char *pcName, uint16_t usBytes, u
     vCtrlLine(ucLine, cBuf);
 }
 
+/**
+  * @brief  Đo và hiện kết quả so sánh cách đóng gói (phím 9 ở menu chính).
+  * @param  None
+  * @retval None
+  */
 void vCtrlShowBench(void)
 {
     CommBench xBench;

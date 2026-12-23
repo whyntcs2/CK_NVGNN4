@@ -1,3 +1,12 @@
+/**
+  ******************************************************************************
+  * @file    cloud.cpp
+  * @brief   Task cloud: giữ kết nối MQTT qua TLS, gửi dữ liệu của STM32 lên Edge và nhận
+  *          tên người dùng, lệnh từ xa. Nội dung được mã hóa giữa STM32 và Edge, ở đây chỉ chuyển tiếp.
+  ******************************************************************************
+  */
+
+/* Includes ------------------------------------------------------------------*/
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -9,40 +18,49 @@
 #include "comm_protocol.h"
 #include "mqtt_ca.h"
 
-#define CLOUD_TASK_STACK    8192U
-#define CLOUD_TASK_PRIO     1U
-#define MQTT_MSG_MAX        (4U + LOG_DATA_MAX)
-#define MQTT_READ_BUF       512U
-#define MQTT_WRITE_BUF      (COMM_PAYLOAD_MAX + 64U)
-#define MQTT_KEEPALIVE_S    10
-#define MQTT_TIMEOUT_MS     10000
+/* Private define ------------------------------------------------------------*/
+#define CLOUD_TASK_STACK    8192U                    /*!< Đơn vị byte (khác với FreeRTOS trên STM32) */
+#define CLOUD_TASK_PRIO     1U                       /*!< Mức ưu tiên của task */
+#define MQTT_MSG_MAX        (4U + LOG_DATA_MAX)      /*!< 4 byte giờ nhận + log đã mã hóa */
+#define MQTT_READ_BUF       512U                     /*!< Bộ đệm nhận của thư viện MQTT */
+#define MQTT_WRITE_BUF      (COMM_PAYLOAD_MAX + 64U) /*!< Bộ đệm gửi, chừa chỗ cho topic và header */
+#define MQTT_KEEPALIVE_S    10                       /*!< Chu kỳ giữ kết nối */
+#define MQTT_TIMEOUT_MS     10000                    /*!< Thời gian chờ trả lời của broker */
 
-static volatile uint8_t ucState = CLOUD_STATE_UNKNOWN;
+/* Private variables ---------------------------------------------------------*/
+static volatile uint8_t ucState = CLOUD_STATE_UNKNOWN; /*!< Trạng thái kết nối CLOUD_STATE_xxx */
 
-static SemaphoreHandle_t xUsersMutex = NULL;
-static CloudMsg   xNames[NAMES_MAX];
-static uint32_t   ulNamesValid = 0;
-static uint32_t   ulNamesDirty = 0;
-static uint32_t   ulUsersOkMs = 0;
-static uint32_t   ulUsersPushMs = 0;
+static SemaphoreHandle_t xUsersMutex = NULL; /*!< Bảo vệ bảng tên và xStatus */
+static CloudMsg   xNames[NAMES_MAX];         /*!< Bản tin tên mới nhất của từng ID */
+static uint32_t   ulNamesValid = 0;          /*!< Bit i bằng 1: đã có tên của ID i */
+static uint32_t   ulNamesDirty = 0;          /*!< Bit i bằng 1: cần gửi tên của ID i cho STM32 */
+static uint32_t   ulUsersOkMs = 0;           /*!< Lần nhận tên gần nhất */
+static uint32_t   ulUsersPushMs = 0;         /*!< Lần gửi lại toàn bộ bảng tên gần nhất */
 
-static StoredLog xBatch[CLOUD_BATCH];
+static StoredLog xBatch[CLOUD_BATCH]; /*!< Các log đang gửi, đặt static để không tốn stack */
 
-static QueueHandle_t xCmdQueue = NULL;
-static QueueHandle_t xResultQueue = NULL;
-static CloudMsg      xStatus;
-static uint8_t       ucStatusNew = 0;
+static QueueHandle_t xCmdQueue = NULL;    /*!< Lệnh từ xa chờ chuyển xuống STM32 */
+static QueueHandle_t xResultQueue = NULL; /*!< Kết quả lệnh chờ gửi lên MQTT */
+static CloudMsg      xStatus;             /*!< Trạng thái cửa mới nhất */
+static uint8_t       ucStatusNew = 0;     /*!< 1: xStatus chưa được gửi */
 
-static uint8_t          ucMqttOn = 0;
-static WiFiClientSecure xMqttNet;
+static uint8_t          ucMqttOn = 0; /*!< 1: đã điền địa chỉ broker */
+static WiFiClientSecure xMqttNet;     /*!< Kết nối TLS */
 static MQTTClient       xMqtt(MQTT_READ_BUF, MQTT_WRITE_BUF);
 
+/* Private function prototypes -----------------------------------------------*/
 static void vTaskCloud(void *pvParameters);
 static int  prvMqttConnect(void);
 static int  prvPublishLogs(void);
 static void prvOnMessage(MQTTClient *pxClient, char cTopic[], char cBytes[], int iLen);
 static int  prvPublishUp(void);
 
+/* Exported functions --------------------------------------------------------*/
+/**
+  * @brief  Tạo mutex, hàng đợi và task cloud.
+  * @param  None
+  * @retval 1 nếu thành công, 0 nếu lỗi hoặc chưa cấu hình MQTT.
+  */
 int cloud_init(void)
 {
     xUsersMutex  = xSemaphoreCreateMutex();
@@ -63,11 +81,22 @@ int cloud_init(void)
     return 1;
 }
 
+/**
+  * @brief  Lấy trạng thái kết nối MQTT.
+  * @param  None
+  * @retval Trạng thái CLOUD_STATE_xxx.
+  */
 uint8_t cloud_state(void)
 {
     return ucState;
 }
 
+/**
+  * @brief  Lấy 1 tên cần gửi cho STM32.
+  * @param  out: nơi ghi bản tin tên
+  * @param  ulStmBoot: boot ID hiện tại của STM32, 0 nếu chưa biết.
+  * @retval 1 nếu có, 0 nếu không còn tên cần gửi.
+  */
 int cloud_take_name(CloudMsg *out, uint32_t ulStmBoot)
 {
     int     r = 0;
@@ -77,6 +106,7 @@ int cloud_take_name(CloudMsg *out, uint32_t ulStmBoot)
         return 0;
     }
     xSemaphoreTake(xUsersMutex, portMAX_DELAY);
+    /* Định kỳ gửi lại toàn bộ, phòng khi khung UART bị mất */
     if (millis() - ulUsersPushMs >= USERS_RESEND_MS) {
         ulUsersPushMs = millis();
         ulNamesDirty |= ulNamesValid;
@@ -84,6 +114,7 @@ int cloud_take_name(CloudMsg *out, uint32_t ulStmBoot)
     for (i = 0; i < NAMES_MAX && r == 0; i++) {
         if (ulNamesDirty & (1UL << i)) {
             ulNamesDirty &= ~(1UL << i);
+            /* Tên mã hóa cho lần khởi động khác thì STM32 sẽ từ chối, không cần gửi */
             if (ulStmBoot != 0U && (uint32_t)Comm_GetLe(xNames[i].data + 4, 4) != ulStmBoot) {
                 continue;
             }
@@ -95,6 +126,11 @@ int cloud_take_name(CloudMsg *out, uint32_t ulStmBoot)
     return r;
 }
 
+/**
+  * @brief  Đánh dấu gửi lại toàn bộ bảng tên cho STM32.
+  * @param  None
+  * @retval None
+  */
 void cloud_resend_names(void)
 {
     if (xUsersMutex == NULL) {
@@ -105,11 +141,23 @@ void cloud_resend_names(void)
     xSemaphoreGive(xUsersMutex);
 }
 
+/**
+  * @brief  Lấy 1 lệnh từ xa cần chuyển xuống STM32.
+  * @param  out: nơi ghi lệnh.
+  * @retval 1 nếu có, 0 nếu không.
+  */
 int cloud_take_cmd(CloudMsg *out)
 {
     return (xCmdQueue != NULL && xQueueReceive(xCmdQueue, out, 0) == pdPASS) ? 1 : 0;
 }
 
+/**
+  * @brief  Nhận kết quả lệnh hoặc trạng thái cửa từ STM32 để gửi lên MQTT.
+  * @param  type: loại khung COMM_CMD_RESULT hoặc COMM_LOCK_STATUS
+  * @param  data: nội dung đã mã hóa
+  * @param  len: số byte nội dung.
+  * @retval None
+  */
 void cloud_put_up(uint8_t type, const uint8_t *data, uint16_t len)
 {
     CloudMsg xMsg;
@@ -120,6 +168,7 @@ void cloud_put_up(uint8_t type, const uint8_t *data, uint16_t len)
     xMsg.type = type;
     xMsg.len  = (uint8_t)len;
     memcpy(xMsg.data, data, len);
+    /* Trạng thái chỉ cần bản mới nhất, còn kết quả lệnh phải gửi đủ */
     if (type == COMM_LOCK_STATUS) {
         xSemaphoreTake(xUsersMutex, portMAX_DELAY);
         xStatus     = xMsg;
@@ -130,6 +179,12 @@ void cloud_put_up(uint8_t type, const uint8_t *data, uint16_t len)
     }
 }
 
+/**
+  * @brief  Lấy thông tin bảng tên để hiện trên trang web.
+  * @param  pusCount: số người có tên
+  * @param  pulAgeSec: số giây từ lần nhận tên gần nhất.
+  * @retval 1 nếu đã nhận bảng tên, 0 nếu chưa.
+  */
 int cloud_users_info(uint16_t *pusCount, uint32_t *pulAgeSec)
 {
     int     r = 0;
@@ -142,6 +197,7 @@ int cloud_users_info(uint16_t *pusCount, uint32_t *pulAgeSec)
     if (ulNamesValid != 0U) {
         *pusCount = 0;
         for (i = 0; i < NAMES_MAX; i++) {
+            /* 28 byte header và tag, 2 byte ID; dài hơn nghĩa là tên không rỗng */
             if ((ulNamesValid & (1UL << i)) && xNames[i].len > 28U + 2U) {
                 (*pusCount)++;
             }
@@ -153,6 +209,12 @@ int cloud_users_info(uint16_t *pusCount, uint32_t *pulAgeSec)
     return r;
 }
 
+/* Private functions ---------------------------------------------------------*/
+/**
+  * @brief  Vòng lặp của task: giữ kết nối, gửi kết quả / trạng thái rồi gửi log.
+  * @param  pvParameters: không sử dụng.
+  * @retval None
+  */
 static void vTaskCloud(void *pvParameters)
 {
     uint32_t ulNextLog   = 0;
@@ -165,6 +227,7 @@ static void vTaskCloud(void *pvParameters)
 
     (void)pvParameters;
     Serial.println("[CLOUD] Task cloud chay");
+    /* Chỉ kết nối broker có chứng chỉ hợp lệ; mất kết nối thì broker tự báo online = 0 */
     xMqttNet.setCACert(MQTT_CA_PEM);
     xMqtt.begin(MQTT_HOST, MQTT_PORT, xMqttNet);
     xMqtt.setOptions(MQTT_KEEPALIVE_S, true, MQTT_TIMEOUT_MS);
@@ -172,6 +235,7 @@ static void vTaskCloud(void *pvParameters)
     xMqtt.onMessageAdvanced(prvOnMessage);
 
     for (;;) {
+        /* Mất WiFi: đóng kết nối và chờ */
         if (!net_wifi_ok()) {
             if (xMqtt.connected()) {
                 xMqtt.disconnect();
@@ -188,6 +252,7 @@ static void vTaskCloud(void *pvParameters)
         if (xMqtt.connected()) {
             xMqtt.loop();
         } else if (net_epoch() == 0U) {
+            /* Chưa có giờ thì không kiểm tra được hạn của chứng chỉ TLS */
             ucState = ucEverConnected ? CLOUD_STATE_ERROR : CLOUD_STATE_UNKNOWN;
             vTaskDelay(1000 / portTICK_PERIOD_MS);
             continue;
@@ -200,6 +265,7 @@ static void vTaskCloud(void *pvParameters)
                 if (ucConnFails < 255U) {
                     ucConnFails++;
                 }
+                /* Lần đầu hỏng thì thử lại sớm; các lần sau chờ lâu gấp đôi */
                 if (!ucEverConnected && ucConnFails == 1U) {
                     ucState    = CLOUD_STATE_UNKNOWN;
                     ulNextConn = millis() + 2000UL;
@@ -215,6 +281,7 @@ static void vTaskCloud(void *pvParameters)
             ucState = CLOUD_STATE_ERROR;
         }
 
+        /* Gửi log; bị lỗi thì chờ rồi thử lại, log vẫn còn trong LittleFS */
         if (xMqtt.connected() && log_store_count() > 0U && (int32_t)(ulNow - ulNextLog) >= 0) {
             if (prvPublishLogs()) {
                 ulRetry   = CLOUD_RETRY_MIN_MS;
@@ -233,6 +300,11 @@ static void vTaskCloud(void *pvParameters)
     }
 }
 
+/**
+  * @brief  Kết nối broker, đăng ký topic và báo đang online.
+  * @param  None
+  * @retval 1 nếu thành công, 0 nếu lỗi.
+  */
 static int prvMqttConnect(void)
 {
     if (net_epoch() == 0U) {
@@ -255,6 +327,11 @@ static int prvMqttConnect(void)
     return 1;
 }
 
+/**
+  * @brief  Gửi 1 lượt log lên MQTT, gửi được bao nhiêu thì xóa bấy nhiêu.
+  * @param  None
+  * @retval 1 nếu gửi hết lượt, 0 nếu lỗi.
+  */
 static int prvPublishLogs(void)
 {
     static uint8_t ucMsg[MQTT_MSG_MAX];
@@ -263,8 +340,11 @@ static int prvPublishLogs(void)
 
     n = log_store_peek(xBatch, CLOUD_BATCH);
     for (i = 0; i < n; i++) {
+        /* Bản tin: giờ ESP32 nhận (4 byte)
+           log đã mã hóa */
         Comm_PutLe(ucMsg, xBatch[i].rx_epoch, 4);
         memcpy(ucMsg + 4, xBatch[i].data, xBatch[i].len);
+        /* QoS 1: chờ broker xác nhận */
         if (!xMqtt.publish(MQTT_TOPIC_EVENT, (const char *)ucMsg, (int)(4U + xBatch[i].len), false, 1)) {
             Serial.printf("[MQTT] Publish loi (err %d)\n", (int)xMqtt.lastError());
             ucState = CLOUD_STATE_ERROR;
@@ -285,6 +365,11 @@ static int prvPublishLogs(void)
     return iOk;
 }
 
+/**
+  * @brief  Gửi kết quả lệnh và trạng thái cửa đang chờ.
+  * @param  None
+  * @retval 1 nếu không còn gì chờ gửi, 0 nếu lỗi.
+  */
 static int prvPublishUp(void)
 {
     CloudMsg xMsg;
@@ -294,6 +379,7 @@ static int prvPublishUp(void)
         if (!xMqtt.publish(MQTT_TOPIC_RESULT, (const char *)xMsg.data, xMsg.len, false, 1)) {
             return 0;
         }
+        /* Gửi được rồi mới xóa khỏi hàng đợi */
         xQueueReceive(xResultQueue, &xMsg, 0);
         Serial.printf("[MQTT] Da gui ket qua lenh (%u byte ma hoa)\n", (unsigned)xMsg.len);
     }
@@ -302,6 +388,7 @@ static int prvPublishUp(void)
     xMsg   = xStatus;
     ucStatusNew = 0;
     xSemaphoreGive(xUsersMutex);
+    /* Trạng thái được broker giữ lại (retained). Gửi lỗi thì đánh dấu gửi lại */
     if (ucHave && !xMqtt.publish(MQTT_TOPIC_STATUS, (const char *)xMsg.data, xMsg.len, true, 1)) {
         xSemaphoreTake(xUsersMutex, portMAX_DELAY);
         if (!ucStatusNew) {
@@ -313,8 +400,18 @@ static int prvPublishUp(void)
     return 1;
 }
 
+/**
+  * @brief  Nhận bản tin MQTT: lệnh từ xa hoặc tên người dùng.
+  * @note   Thư viện gọi hàm này bên trong xMqtt.loop(), tức là trong task cloud.
+  * @param  pxClient: không sử dụng
+  * @param  cTopic: topic của bản tin
+  * @param  cBytes: nội dung bản tin
+  * @param  iLen: số byte nội dung.
+  * @retval None
+  */
 static void prvOnMessage(MQTTClient *pxClient, char cTopic[], char cBytes[], int iLen)
 {
+    /* Bỏ ký tự '+' ở cuối topic đăng ký */
     size_t uxPrefix = strlen(MQTT_TOPIC_USERS) - 1U;
     char  *pcEnd;
     long   lId;
@@ -337,6 +434,7 @@ static void prvOnMessage(MQTTClient *pxClient, char cTopic[], char cBytes[], int
     if (strncmp(cTopic, MQTT_TOPIC_USERS, uxPrefix) != 0 || iLen <= 0) {
         return;
     }
+    /* ID ở cuối topic phải khớp với ID trong IV (byte 11) */
     lId = strtol(cTopic + uxPrefix, &pcEnd, 10);
     if (pcEnd == cTopic + uxPrefix || *pcEnd != '\0' || lId < 0 || lId >= (long)NAMES_MAX ||
         iLen < 28 || iLen > (int)sizeof(xNames[0].data) || (uint8_t)cBytes[11] != (uint8_t)lId) {

@@ -1,37 +1,57 @@
+/**
+  ******************************************************************************
+  * @file    task_as608.c
+  * @brief   Task AS608: quét vân tay liên tục và thực hiện các lệnh đăng ký, xóa, tra.
+  *          Chỉ task này được gọi thư viện as608.c.
+  ******************************************************************************
+  */
+
+/* Includes ------------------------------------------------------------------*/
 #include "task_as608.h"
 #include "as608.h"
 #include "uart.h"                  
 #include "task.h"
 #include "queue.h"
 
-#define AS608_TASK_STACK        256
-#define AS608_CMD_QUEUE_LEN     4
-#define AS608_EVT_QUEUE_LEN     8
-#define AS608_BOOT_DELAY_MS     300
-#define AS608_RETRY             3
-#define AS608_RETRY_DELAY_MS    100
-#define AS608_SCAN_PERIOD_MS    250
-#define AS608_POLL_MS           100
-#define AS608_REMOVE_TIMEOUT_MS 5000
-#define AS608_ERROR_BACKOFF_MS  1000
-#define AS608_ENROLL_TIMEOUT_MS 10000
+/* Private define ------------------------------------------------------------*/
+#define AS608_TASK_STACK        256   /*!< Đơn vị word (4 byte) */
+#define AS608_CMD_QUEUE_LEN     4     /*!< Số lệnh chờ tối đa */
+#define AS608_EVT_QUEUE_LEN     8     /*!< Số sự kiện chờ tối đa */
+#define AS608_BOOT_DELAY_MS     300   /*!< Chờ module khởi động */
+#define AS608_RETRY             3     /*!< Số lần thử trước khi báo lỗi */
+#define AS608_RETRY_DELAY_MS    100   /*!< Thời gian giữa các lần thử */
+#define AS608_SCAN_PERIOD_MS    250   /*!< Chu kỳ quét khi không có ngón tay */
+#define AS608_POLL_MS           100   /*!< Chu kỳ kiểm tra khi chờ đặt / nhấc tay */
+#define AS608_REMOVE_TIMEOUT_MS 5000  /*!< Thời gian chờ nhấc tay sau khi quét */
+#define AS608_ERROR_BACKOFF_MS  1000  /*!< Thời gian nghỉ khi mất giao tiếp */
+#define AS608_ENROLL_TIMEOUT_MS 10000 /*!< Thời gian chờ mỗi bước đăng ký */
 
+/* Private typedef -----------------------------------------------------------*/
+/**
+  * @brief  Trạng thái của task
+  */
 typedef enum {
-    AS608_STATE_SCAN = 0,
-    AS608_STATE_PAUSED
+    AS608_STATE_SCAN = 0, /*!< Đang quét vân tay */
+    AS608_STATE_PAUSED    /*!< Tạm dừng, chỉ chờ lệnh */
 } AS608_State;
 
+/**
+  * @brief  Kết quả của 1 bước có chờ người dùng
+  */
 typedef enum {
-    AS608_WAIT_OK = 0,
-    AS608_WAIT_TIMEOUT,
-    AS608_WAIT_CANCEL,
-    AS608_WAIT_COMM
+    AS608_WAIT_OK = 0,  /*!< Hoàn thành */
+    AS608_WAIT_TIMEOUT, /*!< Hết giờ */
+    AS608_WAIT_CANCEL,  /*!< Bị hủy bằng AS608_CMD_CANCEL */
+    AS608_WAIT_COMM     /*!< Lỗi giao tiếp */
 } AS608_WaitResult;
 
-static QueueHandle_t xCmdQueue   = NULL;
-static QueueHandle_t xEventQueue = NULL;
+/* Private variables ---------------------------------------------------------*/
+static QueueHandle_t xCmdQueue   = NULL; /*!< Lệnh từ task điều khiển */
+static QueueHandle_t xEventQueue = NULL; /*!< Sự kiện gửi cho task điều khiển */
 
-static uint8_t       ucIndexMap[AS608_INDEX_BYTES];
+static uint8_t       ucIndexMap[AS608_INDEX_BYTES]; /*!< Bit i bằng 1: ID i có vân tay */
+
+/* Private function prototypes -----------------------------------------------*/
 static void          vTaskAS608(void *pvParameters);
 static void          prvSendEvent(AS608_EventType eType, uint16_t usId, uint16_t usValue);
 static void          prvStartup(void);
@@ -50,6 +70,12 @@ static void          prvLookup(void);
 static void          prvDeleteId(uint16_t usId);
 static void          prvReadIndex(void);
 
+/* Exported functions --------------------------------------------------------*/
+/**
+  * @brief  Tạo hàng đợi và task AS608.
+  * @param  uxPriority: mức ưu tiên của task.
+  * @retval pdPASS nếu thành công, pdFAIL nếu hết heap.
+  */
 BaseType_t xTaskAS608Create(UBaseType_t uxPriority)
 {
     xCmdQueue   = xQueueCreate(AS608_CMD_QUEUE_LEN, sizeof(AS608_Command));
@@ -60,23 +86,42 @@ BaseType_t xTaskAS608Create(UBaseType_t uxPriority)
     return xTaskCreate(vTaskAS608, "AS608", AS608_TASK_STACK, NULL, uxPriority, NULL);
 }
 
+/**
+  * @brief  Gửi 1 lệnh cho task AS608.
+  * @param  eCmd: loại lệnh AS608_CMD_xxx
+  * @param  usId: ID đi kèm, 0 nếu lệnh không cần
+  * @param  xTicksToWait: thời gian chờ khi hàng đợi đầy.
+  * @retval pdPASS nếu đã gửi, errQUEUE_FULL nếu hàng đợi đầy.
+  */
 BaseType_t xTaskAS608SendCommand(AS608_CmdType eCmd, uint16_t usId, TickType_t xTicksToWait)
 {
     AS608_Command xCmd;
 
     xCmd.eCmd = eCmd;
     xCmd.usId = usId;
+    /* Lệnh hủy được đưa lên đầu hàng đợi để có tác dụng ngay */
     if (eCmd == AS608_CMD_CANCEL) {
         return xQueueSendToFront(xCmdQueue, &xCmd, xTicksToWait);
     }
     return xQueueSendToBack(xCmdQueue, &xCmd, xTicksToWait);
 }
 
+/**
+  * @brief  Lấy 1 sự kiện của task AS608.
+  * @param  pxEvent: nơi ghi sự kiện
+  * @param  xTicksToWait: thời gian chờ tối đa.
+  * @retval pdPASS nếu có sự kiện, pdFAIL nếu hết giờ.
+  */
 BaseType_t xTaskAS608GetEvent(AS608_Event *pxEvent, TickType_t xTicksToWait)
 {
     return xQueueReceive(xEventQueue, pxEvent, xTicksToWait);
 }
 
+/**
+  * @brief  Kiểm tra ID có vân tay, theo lần đọc danh sách gần nhất.
+  * @param  usId: ID cần kiểm tra.
+  * @retval pdTRUE nếu có, pdFALSE nếu không.
+  */
 BaseType_t xTaskAS608HasId(uint16_t usId)
 {
     if (usId >= AS608_MAX_ID) {
@@ -85,6 +130,14 @@ BaseType_t xTaskAS608HasId(uint16_t usId)
     return ((ucIndexMap[usId / 8U] & (1U << (usId % 8U))) != 0U) ? pdTRUE : pdFALSE;
 }
 
+/* Private functions ---------------------------------------------------------*/
+/**
+  * @brief  Gửi 1 sự kiện, không chờ nếu hàng đợi đầy.
+  * @param  eType: loại sự kiện
+  * @param  usId: ID hoặc số lượng
+  * @param  usValue: giá trị kèm theo.
+  * @retval None
+  */
 static void prvSendEvent(AS608_EventType eType, uint16_t usId, uint16_t usValue)
 {
     AS608_Event xEvent;
@@ -95,6 +148,11 @@ static void prvSendEvent(AS608_EventType eType, uint16_t usId, uint16_t usValue)
     xQueueSendToBack(xEventQueue, &xEvent, 0);
 }
 
+/**
+  * @brief  Đếm số mẫu vân tay đang lưu trong module.
+  * @param  pusCount: số mẫu, chỉ hợp lệ khi trả về IdxTbl_OK.
+  * @retval Kết quả đọc bảng chỉ mục.
+  */
 static IdxTbl_Status prvCountTemplates(uint16_t *pusCount)
 {
     uint8_t       ucTable[32];
@@ -113,6 +171,11 @@ static IdxTbl_Status prvCountTemplates(uint16_t *pusCount)
     return IdxTbl_OK;
 }
 
+/**
+  * @brief  Chờ module khởi động, kiểm tra giao tiếp và báo READY hoặc ERROR.
+  * @param  None
+  * @retval None
+  */
 static void prvStartup(void)
 {
     IdxTbl_Status eIdx = IdxTbl_COMM_ERR;
@@ -137,6 +200,12 @@ static void prvStartup(void)
     }
 }
 
+/**
+  * @brief  Thực hiện 1 lệnh lấy từ hàng đợi.
+  * @param  pxCmd: lệnh cần thực hiện
+  * @param  peState: trạng thái của task, có thể bị thay đổi.
+  * @retval None
+  */
 static void prvHandleCommand(const AS608_Command *pxCmd, AS608_State *peState)
 {
     switch (pxCmd->eCmd) {
@@ -151,7 +220,7 @@ static void prvHandleCommand(const AS608_Command *pxCmd, AS608_State *peState)
     case AS608_CMD_ENROLL:
         prvEnroll();
         break;
-    case AS608_CMD_CANCEL:
+    case AS608_CMD_CANCEL: /* Không có việc nào đang chạy nên không cần hủy */
         break;
     case AS608_CMD_REENROLL:
         prvReenroll(pxCmd->usId);
@@ -170,6 +239,12 @@ static void prvHandleCommand(const AS608_Command *pxCmd, AS608_State *peState)
     }
 }
 
+/**
+  * @brief  Chờ người dùng nhấc tay để không quét lại cùng 1 lần đặt.
+  * @note   Kết thúc sớm khi có lệnh PAUSE.
+  * @param  None
+  * @retval None
+  */
 static void prvWaitRemove(void)
 {
     TickType_t    xStart = xTaskGetTickCount();
@@ -190,6 +265,11 @@ static void prvWaitRemove(void)
     }
 }
 
+/**
+  * @brief  Quét vân tay 1 lần và gửi kết quả.
+  * @param  peState: trạng thái của task, có thể bị thay đổi bởi lệnh nhận được.
+  * @retval None
+  */
 static void prvScanOnce(AS608_State *peState)
 {
     static uint8_t  ucCommErr  = 0;
@@ -202,6 +282,7 @@ static void prvScanOnce(AS608_State *peState)
     eId = as608_identify(&usId, &usScore);
 
     if (eId != ID_COMM_ERR) {
+        /* Đã báo lỗi trước đó mà nay giao tiếp lại được: báo READY */
         if (ucReported != 0U) {
             uint16_t usCount = 0;
             if (prvCountTemplates(&usCount) == IdxTbl_OK) {
@@ -214,6 +295,7 @@ static void prvScanOnce(AS608_State *peState)
 
     switch (eId) {
     case ID_NO_FINGER:
+        /* Chờ đến chu kỳ quét sau, có lệnh thì làm ngay */
         if (xQueueReceive(xCmdQueue, &xCmd, AS608_SCAN_PERIOD_MS / portTICK_RATE_MS) == pdPASS) {
             prvHandleCommand(&xCmd, peState);
         }
@@ -237,6 +319,7 @@ static void prvScanOnce(AS608_State *peState)
     default:
     {
         TickType_t xBackoff;
+        /* Lỗi giao tiếp: chỉ báo 1 lần khi đã sai liên tiếp AS608_RETRY lần */
         ucCommErr++;
         if (ucCommErr >= AS608_RETRY && ucReported == 0) {
             prvSendEvent(AS608_EVT_ERROR, 0, 0xFF);
@@ -251,6 +334,11 @@ static void prvScanOnce(AS608_State *peState)
     }
 }
 
+/**
+  * @brief  Chờ một khoảng thời gian, đồng thời kiểm tra lệnh hủy.
+  * @param  usWaitMs: thời gian chờ, đơn vị ms.
+  * @retval pdTRUE nếu có lệnh hủy, pdFALSE nếu không.
+  */
 static BaseType_t prvCheckCancel(uint16_t usWaitMs)
 {
     AS608_Command xCmd;
@@ -260,11 +348,17 @@ static BaseType_t prvCheckCancel(uint16_t usWaitMs)
             xQueueReceive(xCmdQueue, &xCmd, 0);
             return pdTRUE;
         }
+        /* Lệnh khác được giữ trong hàng đợi, vẫn phải chờ để không quét dồn dập */
         vTaskDelay(usWaitMs / portTICK_RATE_MS);
     }
     return pdFALSE;
 }
 
+/**
+  * @brief  Chờ đặt tay, chụp ảnh và tạo đặc trưng vào CharBuffer.
+  * @param  ucBuffer: CharBuffer nhận đặc trưng: 1 hoặc 2.
+  * @retval Kết quả của bước AS608_WaitResult.
+  */
 static AS608_WaitResult prvCapture(uint8_t ucBuffer)
 {
     TickType_t    xStart = xTaskGetTickCount();
@@ -282,10 +376,11 @@ static AS608_WaitResult prvCapture(uint8_t ucBuffer)
             if (eTz == Img2Tz_COMM_ERR || eTz == Img2Tz_PKT_ERR) {
                 return AS608_WAIT_COMM;
             }
-            eImg = GenImg_IMG_FAIL;
+            eImg = GenImg_IMG_FAIL; /* Không đủ đặc trưng cũng coi là ảnh xấu */
         }
 
         if (eImg == GenImg_IMG_FAIL) {
+            /* Chỉ báo ảnh xấu 1 lần cho mỗi lần chờ */
             if (ucBadSent == 0) {
                 prvSendEvent(AS608_EVT_BAD_IMAGE, 0, 0);
                 ucBadSent = 1;
@@ -303,6 +398,11 @@ static AS608_WaitResult prvCapture(uint8_t ucBuffer)
     }
 }
 
+/**
+  * @brief  Chờ nhấc tay trong lúc đăng ký, có thể bị hủy.
+  * @param  None
+  * @retval Kết quả của bước AS608_WaitResult.
+  */
 static AS608_WaitResult prvWaitRemoveCancel(void)
 {
     TickType_t    xStart = xTaskGetTickCount();
@@ -325,6 +425,11 @@ static AS608_WaitResult prvWaitRemoveCancel(void)
     }
 }
 
+/**
+  * @brief  Gửi sự kiện kết thúc đăng ký khi 1 bước không hoàn thành.
+  * @param  eWait: kết quả của bước bị hỏng.
+  * @retval None
+  */
 static void prvEnrollEnd(AS608_WaitResult eWait)
 {
     if (eWait == AS608_WAIT_CANCEL) {
@@ -337,6 +442,12 @@ static void prvEnrollEnd(AS608_WaitResult eWait)
     prvWaitRemove();
 }
 
+/**
+  * @brief  Đăng ký vân tay vào 1 ID: đặt tay 2 lần, ghép mẫu rồi lưu.
+  * @param  usTargetId: ID sẽ lưu mẫu
+  * @param  ucIsReenroll: 1: đăng ký lại cho ID đã có, 0: đăng ký mới.
+  * @retval None
+  */
 static void prvEnrollTo(uint16_t usTargetId, uint8_t ucIsReenroll)
 {
     Search_Status    eSearch;
@@ -345,6 +456,7 @@ static void prvEnrollTo(uint16_t usTargetId, uint8_t ucIsReenroll)
     uint16_t         usDupId = 0;
     uint16_t         usScore = 0;
 
+    /* Bước 1: đặt tay lần 1 */
     prvSendEvent(AS608_EVT_ENROLL_STEP, usTargetId, AS608_STEP_PLACE_1);
     eWait = prvCapture(1);
     if (eWait != AS608_WAIT_OK) {
@@ -352,6 +464,7 @@ static void prvEnrollTo(uint16_t usTargetId, uint8_t ucIsReenroll)
         return;
     }
 
+    /* Bước 2: ngón tay đã thuộc ID khác thì từ chối */
     eSearch = as608_Search(1, 0, AS608_LIB_SIZE, &usDupId, &usScore);
     if (eSearch == Search_OK) {
         if (!(ucIsReenroll && usDupId == usTargetId)) {
@@ -364,6 +477,7 @@ static void prvEnrollTo(uint16_t usTargetId, uint8_t ucIsReenroll)
         return;
     }
 
+    /* Bước 3: nhấc tay ra */
     prvSendEvent(AS608_EVT_ENROLL_STEP, usTargetId, AS608_STEP_REMOVE);
     eWait = prvWaitRemoveCancel();
     if (eWait != AS608_WAIT_OK) {
@@ -371,6 +485,7 @@ static void prvEnrollTo(uint16_t usTargetId, uint8_t ucIsReenroll)
         return;
     }
 
+    /* Bước 4: đặt lại đúng ngón đó */
     prvSendEvent(AS608_EVT_ENROLL_STEP, usTargetId, AS608_STEP_PLACE_2);
     eWait = prvCapture(2);
     if (eWait != AS608_WAIT_OK) {
@@ -378,6 +493,7 @@ static void prvEnrollTo(uint16_t usTargetId, uint8_t ucIsReenroll)
         return;
     }
 
+    /* Bước 5: ghép 2 lần đặt thành 1 mẫu và lưu vào module */
     eSave = as608_enroll_save(usTargetId);
     if (eSave == ENROLL_OK) {
         prvSendEvent(AS608_EVT_ENROLL_OK, usTargetId, 0);
@@ -394,6 +510,11 @@ static void prvEnrollTo(uint16_t usTargetId, uint8_t ucIsReenroll)
     prvWaitRemove();
 }
 
+/**
+  * @brief  Đăng ký vân tay mới vào ID trống đầu tiên.
+  * @param  None
+  * @retval None
+  */
 static void prvEnroll(void)
 {
     FreeId_Status eFree;
@@ -411,6 +532,11 @@ static void prvEnroll(void)
     prvEnrollTo(usNewId, 0);
 }
 
+/**
+  * @brief  Đăng ký lại vân tay cho ID đã có.
+  * @param  usId: ID cần đăng ký lại.
+  * @retval None
+  */
 static void prvReenroll(uint16_t usId)
 {
     if (usId >= AS608_LIB_SIZE) {
@@ -420,6 +546,11 @@ static void prvReenroll(uint16_t usId)
     prvEnrollTo(usId, 1);
 }
 
+/**
+  * @brief  Tra ngón tay thuộc ID nào, không mở cửa.
+  * @param  None
+  * @retval None
+  */
 static void prvLookup(void)
 {
     AS608_WaitResult eWait;
@@ -452,6 +583,11 @@ static void prvLookup(void)
     prvWaitRemove();
 }
 
+/**
+  * @brief  Xóa vân tay của 1 ID.
+  * @param  usId: ID cần xóa.
+  * @retval None
+  */
 static void prvDeleteId(uint16_t usId)
 {
     Delete_Status eDel;
@@ -468,6 +604,11 @@ static void prvDeleteId(uint16_t usId)
     }
 }
 
+/**
+  * @brief  Đọc danh sách ID đang có vân tay vào ucIndexMap.
+  * @param  None
+  * @retval None
+  */
 static void prvReadIndex(void)
 {
     uint8_t       ucTable[32];
@@ -483,6 +624,7 @@ static void prvReadIndex(void)
         ucMap[usPos] = 0;
     }
 
+    /* Đọc vào mảng tạm, chỉ dùng khi đã đọc đủ các trang */
     for (ucPage = 0; ucPage < AS608_IDX_PAGES; ucPage++) {
         for (ucTry = 0; ucTry < AS608_RETRY; ucTry++) {
             eStatus = as608_ReadIndexTable(ucPage, ucTable);
@@ -504,6 +646,7 @@ static void prvReadIndex(void)
         }
     }
 
+    /* Chép trong vùng găng để task khác không đọc phải danh sách dở dang */
     taskENTER_CRITICAL();
     for (usPos = 0; usPos < AS608_INDEX_BYTES; usPos++) {
         ucIndexMap[usPos] = ucMap[usPos];
@@ -513,6 +656,11 @@ static void prvReadIndex(void)
     prvSendEvent(AS608_EVT_INDEX_READY, usCount, 0);
 }
 
+/**
+  * @brief  Vòng lặp của task: ưu tiên lệnh, không có lệnh thì quét vân tay.
+  * @param  pvParameters: không sử dụng.
+  * @retval None
+  */
 static void vTaskAS608(void *pvParameters)
 {
     AS608_State   eState = AS608_STATE_SCAN;
@@ -538,6 +686,11 @@ static void vTaskAS608(void *pvParameters)
     }
 }
 
+/**
+  * @brief  Lấy hàng đợi sự kiện để đưa vào Queue Set.
+  * @param  None
+  * @retval Hàng đợi sự kiện, NULL nếu chưa tạo task.
+  */
 QueueHandle_t xTaskAS608EventQueue(void)
 {
     return xEventQueue;

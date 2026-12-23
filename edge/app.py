@@ -1,5 +1,13 @@
-"""Native Windows desktop UI for LockScope built with CustomTkinter."""
+"""
+******************************************************************************
+@file    app.py
+@brief   Giao diện trên máy tính của LockScope, viết bằng CustomTkinter.
+         Chỉ hiển thị và nhận thao tác, dữ liệu lấy từ EdgeService trong edge.py.
+         Gồm 5 trang: tổng quan, nhật ký, người dùng, thiết bị và nạp firmware.
+******************************************************************************
+"""
 
+# Imports ---------------------------------------------------------------------
 from datetime import datetime
 import json
 from pathlib import Path
@@ -12,12 +20,14 @@ import edge
 import names
 import ota_client
 
+# Private constants -----------------------------------------------------------
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
 FONT = "Segoe UI"
 MONO = "Consolas"
 
+# Bảng màu: (giao diện sáng, giao diện tối)
 PALETTE = {
     "bg": ("#eef2f9", "#0b1020"),
     "sidebar": ("#ffffff", "#11172b"),
@@ -38,6 +48,7 @@ PALETTE = {
     "blue_bg": ("#e6f0ff", "#1a2f52"),
 }
 
+# Màu nền của thẻ lớn theo chế độ khóa
 HERO_THEMES = {
     "normal": ("#4338ca", "#312e81"),
     "locked": ("#be123c", "#881337"),
@@ -45,10 +56,16 @@ HERO_THEMES = {
     "unknown": ("#475569", "#2c3648"),
 }
 
-FILTER_OPTIONS = ["Mọi sự kiện", "Lệnh mở", "Thất bại", "Cảnh báo", "Hệ thống"]
+FILTER_OPTIONS = ["Mọi sự kiện", "Lệnh mở", "Thất bại", "Cảnh báo", "Hệ thống"]  # Các lựa chọn lọc nhật ký
 
 
+# Private functions -----------------------------------------------------------
 def _tone_colors(tone: str) -> tuple[tuple[str, str], tuple[str, str]]:
+    """
+    @brief  Chọn màu chữ và màu nền theo mức độ.
+    @param  tone: good, warn, bad, blue hoặc chuỗi khác cho màu xám.
+    @retval Màu chữ và màu nền.
+    """
     if tone == "good":
         return PALETTE["good"], PALETTE["good_bg"]
     if tone == "warn":
@@ -60,23 +77,33 @@ def _tone_colors(tone: str) -> tuple[tuple[str, str], tuple[str, str]]:
     return PALETTE["muted"], PALETTE["soft"]
 
 
+# Exported types --------------------------------------------------------------
 class LockScopeApp(ctk.CTk):
-    """Desktop control and monitoring window for Door Edge."""
+    """
+    @brief  Cửa sổ chính để giám sát và điều khiển cửa.
+    @note   Chỉ luồng chính được sửa giao diện, luồng khác phải gọi qua _ota_dispatch().
+    """
 
     def __init__(self, service: edge.EdgeService) -> None:
+        """
+        @brief  Tạo cửa sổ, các trang và bắt đầu cập nhật định kỳ.
+        @param  service: nơi cung cấp dữ liệu và nhận lệnh.
+        @retval None
+        """
         super().__init__()
         self.service = service
-        self._closing = False
-        self._after_id: str | None = None
-        self._current_tab = "home"
-        self._dark = True
-        self._snapshot: dict = {}
+        self._closing = False              # True: cửa sổ đang đóng, không cập nhật nữa
+        self._after_id: str | None = None  # Mã hẹn giờ của lần cập nhật kế tiếp
+        self._current_tab = "home"         # Trang đang mở
+        self._dark = True                  # True: giao diện tối
+        self._snapshot: dict = {}          # Dữ liệu của lần cập nhật gần nhất
 
+        # Nội dung đã vẽ lần trước, không đổi thì không vẽ lại để tránh nháy
         self._recent_sig = ""
         self._history_sig = ""
         self._users_sig = ""
         self._logs_sig = ""
-        self._ota_busy = False
+        self._ota_busy = False  # True: đang kiểm tra hoặc đang nạp
 
         self.title("LockScope · Giám sát & Điều khiển cửa")
         self.geometry("1160x760")
@@ -95,6 +122,11 @@ class LockScopeApp(ctk.CTk):
 
     # ------------------------------------------------------------------ Layout
     def _build_sidebar(self) -> None:
+        """
+        @brief  Tạo thanh bên trái: tên, trạng thái, menu và nút mở cửa.
+        @param  None
+        @retval None
+        """
         sb = ctk.CTkFrame(
             self,
             width=232,
@@ -144,6 +176,7 @@ class LockScopeApp(ctk.CTk):
                 height=40,
                 corner_radius=12,
                 font=(FONT, 13, "bold"),
+                # k=key: giữ giá trị của từng vòng lặp, nếu không mọi nút đều mở trang cuối
                 command=lambda k=key: self._select_tab(k),
             )
             btn.grid(row=idx, column=0, sticky="ew", padx=14, pady=4)
@@ -186,6 +219,11 @@ class LockScopeApp(ctk.CTk):
         ).grid(row=2, column=0, sticky="w", padx=4)
 
     def _build_main(self) -> None:
+        """
+        @brief  Tạo phần bên phải: tiêu đề, dòng cảnh báo và các trang.
+        @param  None
+        @retval None
+        """
         main = ctk.CTkFrame(self, fg_color="transparent")
         main.grid(row=0, column=1, sticky="nsew", padx=22, pady=18)
         main.grid_columnconfigure(0, weight=1)
@@ -254,6 +292,11 @@ class LockScopeApp(ctk.CTk):
 
     # ------------------------------------------------------------------ Page: Home
     def _build_home_page(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
+        """
+        @brief  Tạo trang tổng quan.
+        @param  parent: khung chứa trang.
+        @retval Khung của trang.
+        """
         page = ctk.CTkFrame(parent, fg_color="transparent")
         page.grid_columnconfigure(0, weight=3)
         page.grid_columnconfigure(1, weight=2)
@@ -427,6 +470,11 @@ class LockScopeApp(ctk.CTk):
 
     # ------------------------------------------------------------------ Page: History
     def _build_history_page(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
+        """
+        @brief  Tạo trang nhật ký: ô tìm kiếm, bộ lọc và nút xuất CSV.
+        @param  parent: khung chứa trang.
+        @retval Khung của trang.
+        """
         page = ctk.CTkFrame(
             parent, corner_radius=16, fg_color=PALETTE["card"], border_width=1, border_color=PALETTE["line"]
         )
@@ -498,6 +546,11 @@ class LockScopeApp(ctk.CTk):
 
     # ------------------------------------------------------------------ Page: Users & Remote
     def _build_users_page(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
+        """
+        @brief  Tạo trang người dùng: nhập tên, danh sách và lệnh xóa theo ID.
+        @param  parent: khung chứa trang.
+        @retval Khung của trang.
+        """
         page = ctk.CTkFrame(parent, fg_color="transparent")
         page.grid_columnconfigure(0, weight=1)
         page.grid_rowconfigure(1, weight=1)
@@ -630,6 +683,11 @@ class LockScopeApp(ctk.CTk):
 
     # ------------------------------------------------------------------ Page: Devices & Logs
     def _build_devices_page(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
+        """
+        @brief  Tạo trang thiết bị: trạng thái từng phần và log hệ thống.
+        @param  parent: khung chứa trang.
+        @retval Khung của trang.
+        """
         page = ctk.CTkFrame(parent, fg_color="transparent")
         page.grid_columnconfigure(0, weight=1)
         page.grid_rowconfigure(1, weight=1)
@@ -689,12 +747,18 @@ class LockScopeApp(ctk.CTk):
         return page
 
     def _build_ota_page(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
+        """
+        @brief  Tạo trang nạp firmware: địa chỉ ESP32, chọn file và tiến độ.
+        @param  parent: khung chứa trang.
+        @retval Khung của trang.
+        """
         page = ctk.CTkFrame(parent, fg_color="transparent")
         page.grid_columnconfigure(0, weight=1)
         page.grid_rowconfigure(1, weight=1)
 
         ota_cfg = getattr(self.service, "ota_cfg", {}) or {}
         base_dir = Path(ota_cfg.get("base_dir") or Path(__file__).resolve().parent)
+        # Điền sẵn file .bin, khóa ký và version nếu tìm thấy trong project
         detected = ota_client.detect_stm32_defaults(base_dir)
 
         conn_card = ctk.CTkFrame(
@@ -791,6 +855,7 @@ class LockScopeApp(ctk.CTk):
         )
         self._ota_mode_seg.grid(row=0, column=1, sticky="e")
 
+        # Ưu tiên giá trị trong config.ini, không có thì dùng giá trị tự tìm
         default_bin = self._resolve_ota_path(base_dir, ota_cfg.get("bin_file", "")) or detected["bin_file"]
         default_key = self._resolve_ota_path(base_dir, ota_cfg.get("key_file", "")) or detected["key_file"]
         default_ver = str(detected["version"]) if detected["version"] is not None else "1"
@@ -882,7 +947,7 @@ class LockScopeApp(ctk.CTk):
         action_row.grid_columnconfigure(0, weight=1)
         ctk.CTkCheckBox(
             action_row,
-            text="Chế độ cứu hộ (bỏ qua chống hạ phiên bản, ?rescue=1)",
+            text="Chế độ cứu hộ (nạp cả khi STM32 không phản hồi, ?rescue=1)",
             variable=self._ota_rescue_var,
             font=(FONT, 12),
             text_color=PALETTE["ink"],
@@ -916,6 +981,11 @@ class LockScopeApp(ctk.CTk):
 
     # ------------------------------------------------------------------ Actions
     def _select_tab(self, key: str) -> None:
+        """
+        @brief  Chuyển sang trang khác và đổi màu nút menu.
+        @param  key: tên trang: home, history, users, devices hoặc ota.
+        @retval None
+        """
         self._current_tab = key
         for k, frame in self._pages.items():
             if k == key:
@@ -934,28 +1004,53 @@ class LockScopeApp(ctk.CTk):
             self._render_history()
 
     def _toggle_theme(self) -> None:
+        """
+        @brief  Đổi giữa giao diện sáng và tối.
+        @param  None
+        @retval None
+        """
         self._dark = not self._dark
         ctk.set_appearance_mode("Dark" if self._dark else "Light")
         self._theme_btn.configure(text="Chế độ sáng" if self._dark else "Chế độ tối")
 
     def _clear_filters(self) -> None:
+        """
+        @brief  Xóa ô tìm kiếm và bộ lọc của nhật ký.
+        @param  None
+        @retval None
+        """
         self._search_var.set("")
         self._filter_var.set(FILTER_OPTIONS[0])
         self._render_history()
 
     def _update_oled_preview(self) -> None:
+        """
+        @brief  Hiện trước tên không dấu sẽ thấy trên OLED.
+        @param  None
+        @retval None
+        """
         oled = names.to_oled_name(self._uname_entry.get())
         self._oled_preview.configure(
             text=f"OLED: {oled or 'Chưa nhập tên'} ({len(oled)}/{names.NAME_MAX})"
         )
 
     def _reset_user_form(self) -> None:
+        """
+        @brief  Xóa trắng ô nhập ID và tên.
+        @param  None
+        @retval None
+        """
         self._uid_entry.delete(0, "end")
         self._uname_entry.delete(0, "end")
         self._user_msg.configure(text="")
         self._update_oled_preview()
 
     def _save_user(self) -> None:
+        """
+        @brief  Lưu tên vừa nhập, sai thì báo lỗi ngay dưới ô nhập.
+        @param  None
+        @retval None
+        """
         raw_id = self._uid_entry.get().strip()
         if not raw_id.isdigit():
             self._user_msg.configure(text="ID phải là số nguyên 0–31.", text_color=PALETTE["bad"])
@@ -975,6 +1070,11 @@ class LockScopeApp(ctk.CTk):
         self._refresh_once()
 
     def _delete_user_name(self, uid: int) -> None:
+        """
+        @brief  Hỏi lại rồi xóa tên trong SQLite.
+        @param  uid: ID người dùng.
+        @retval None
+        """
         if not messagebox.askyesno("Xóa tên", f"Xóa tên hiển thị của ID {uid} khỏi cơ sở dữ liệu?"):
             return
         self.service.delete_user(uid)
@@ -982,6 +1082,12 @@ class LockScopeApp(ctk.CTk):
         self._refresh_once()
 
     def _run_command(self, cmd_text: str, confirm_msg: str | None = None) -> None:
+        """
+        @brief  Gửi 1 lệnh từ xa.
+        @param  cmd_text: dòng lệnh, ví dụ "mo"
+        @param  confirm_msg: câu hỏi xác nhận, None để gửi ngay.
+        @retval None
+        """
         if confirm_msg and not messagebox.askyesno("Xác nhận lệnh từ xa", confirm_msg):
             return
         try:
@@ -994,6 +1100,11 @@ class LockScopeApp(ctk.CTk):
         self._refresh_once()
 
     def _remote_by_id(self, verb: str) -> None:
+        """
+        @brief  Gửi lệnh xóa cho ID đang nhập.
+        @param  verb: "xoavt": xóa vân tay, "xoa": xóa cả vân tay và PIN.
+        @retval None
+        """
         raw_id = self._cmd_uid_entry.get().strip()
         if not raw_id.isdigit():
             messagebox.showwarning("Thiếu ID", "Hãy nhập ID số nguyên (0–31).")
@@ -1003,6 +1114,11 @@ class LockScopeApp(ctk.CTk):
         self._run_command(f"{verb} {uid}", f"Gửi lệnh {label} cho ID {uid} xuống STM32?")
 
     def _export_csv(self) -> None:
+        """
+        @brief  Xuất các sự kiện đang lọc ra file CSV.
+        @param  None
+        @retval None
+        """
         events = self._filtered_events()
         if not events:
             messagebox.showinfo("Xuất CSV", "Không có sự kiện phù hợp để xuất.")
@@ -1020,6 +1136,11 @@ class LockScopeApp(ctk.CTk):
 
     # ------------------------------------------------------------------ Rendering
     def _render_header_title(self) -> None:
+        """
+        @brief  Hiện tên của trang đang mở.
+        @param  None
+        @retval None
+        """
         titles = {
             "home": "Tổng quan",
             "history": "Nhật ký truy cập",
@@ -1030,7 +1151,13 @@ class LockScopeApp(ctk.CTk):
         self._page_title.configure(text=titles[self._current_tab])
 
     def _filtered_events(self) -> list[dict]:
+        """
+        @brief  Lọc sự kiện theo ô tìm kiếm và loại sự kiện.
+        @param  None
+        @retval Các sự kiện phù hợp.
+        """
         events = self._snapshot.get("events") or []
+        # Tìm được cả khi gõ có dấu và không dấu
         q = names.to_oled_name(self._search_var.get()).lower()
         q_raw = self._search_var.get().strip().lower()
         flt = self._filter_var.get()
@@ -1054,6 +1181,13 @@ class LockScopeApp(ctk.CTk):
         return out
 
     def _populate_event_rows(self, box: ctk.CTkScrollableFrame, rows: list[dict], full: bool) -> None:
+        """
+        @brief  Vẽ lại danh sách sự kiện.
+        @param  box: khung chứa danh sách
+        @param  rows: các sự kiện cần hiện
+        @param  full: True: hiện cả ID và ngày.
+        @retval None
+        """
         for child in box.winfo_children():
             child.destroy()
         if not rows:
@@ -1090,6 +1224,11 @@ class LockScopeApp(ctk.CTk):
             ).grid(row=0, column=2, padx=(4, 12))
 
     def _render_history(self) -> None:
+        """
+        @brief  Vẽ lại trang nhật ký nếu dữ liệu hoặc bộ lọc thay đổi.
+        @param  None
+        @retval None
+        """
         rows = self._filtered_events()
         sig = json.dumps([rows, self._search_var.get(), self._filter_var.get()], ensure_ascii=False, sort_keys=True)
         if sig == self._history_sig:
@@ -1099,6 +1238,11 @@ class LockScopeApp(ctk.CTk):
         self._history_count.configure(text=f"{len(rows)} sự kiện (tối đa 100 bản ghi gần nhất)")
 
     def _render_users(self, v: dict) -> None:
+        """
+        @brief  Vẽ lại danh sách người dùng nếu có thay đổi.
+        @param  v: dữ liệu từ snapshot().
+        @retval None
+        """
         users = v.get("users") or []
         self._user_count.configure(text=f"{len(users)} người dùng")
         sig = json.dumps(users, ensure_ascii=False)
@@ -1149,6 +1293,11 @@ class LockScopeApp(ctk.CTk):
             btns.grid(row=0, column=2, padx=12)
 
             def load_edit(u_obj=u):
+                """
+                @brief  Đưa thông tin của 1 người lên ô nhập để sửa.
+                @param  u_obj: người được chọn.
+                @retval None
+                """
                 self._uid_entry.delete(0, "end")
                 self._uid_entry.insert(0, str(u_obj["id"]))
                 self._uname_entry.delete(0, "end")
@@ -1178,11 +1327,16 @@ class LockScopeApp(ctk.CTk):
             ).pack(side="left", padx=3)
 
     def _refresh_once(self) -> None:
+        """
+        @brief  Lấy dữ liệu mới và cập nhật toàn bộ giao diện 1 lần.
+        @param  None
+        @retval None
+        """
         v = self.service.snapshot()
         self._snapshot = v
-        s = v.get("status")
+        s = v.get("status")  # None nếu không có trạng thái mới
         age = v.get("age")
-        stale = age is not None and age >= edge.STALE_SECONDS
+        stale = age is not None and age >= edge.STALE_SECONDS  # Trạng thái đã quá hạn
         events = v.get("events") or []
 
         self._render_header_title()
@@ -1244,6 +1398,7 @@ class LockScopeApp(ctk.CTk):
         self._hero_meta.configure(text=f"AES-128-GCM · {servo} · {sensor_txt}")
 
         # KPIs
+        # Thống kê trên tối đa 100 sự kiện gần nhất
         opens = [ev for ev in events if edge.is_open_event(ev)]
         fp = sum(1 for ev in opens if ev.get("method") == 1 and ev.get("reason") == 0)
         pin = sum(1 for ev in opens if ev.get("method") == 2 and ev.get("reason") == 0)
@@ -1267,6 +1422,7 @@ class LockScopeApp(ctk.CTk):
             text=("AS608 phản hồi tốt" if s.get("sensor_ok") else "AS608 cần kiểm tra") if s else "Chờ trạng thái"
         )
 
+        # Boot 0 là cảnh báo do Edge tự thêm nên bỏ qua
         last_boot = next((ev.get("boot") for ev in events if (ev.get("boot") or 0) > 0), None)
         self._kpis[3][0].configure(text=f"v{s['firmware']}" if s else (f"Boot #{last_boot}" if last_boot else "—"))
         self._kpis[3][1].configure(
@@ -1345,18 +1501,34 @@ class LockScopeApp(ctk.CTk):
         self._render_users(v)
 
     def _refresh(self) -> None:
+        """
+        @brief  Cập nhật giao diện rồi hẹn lại sau 1 giây.
+        @param  None
+        @retval None
+        """
         if self._closing:
             return
         self._refresh_once()
         self._after_id = self.after(1000, self._refresh)
 
     def _ota_dispatch(self, fn) -> None:
+        """
+        @brief  Chạy 1 hàm trên luồng chính, dùng khi luồng nạp cần sửa giao diện.
+        @param  fn: hàm cần chạy.
+        @retval None
+        """
         if self._closing:
             return
         self.after(0, lambda: None if self._closing else fn())
 
     @staticmethod
     def _resolve_ota_path(base_dir: Path, raw: str) -> str:
+        """
+        @brief  Đổi đường dẫn trong config.ini thành đường dẫn đầy đủ.
+        @param  base_dir: thư mục gốc của đường dẫn tương đối
+        @param  raw: đường dẫn trong config.ini.
+        @retval Đường dẫn đầy đủ, rỗng nếu không cấu hình.
+        """
         raw = raw.strip()
         if not raw:
             return ""
@@ -1366,6 +1538,13 @@ class LockScopeApp(ctk.CTk):
         return str(p)
 
     def _browse_ota_file(self, var: ctk.StringVar, title: str, filetypes: list[tuple[str, str]]) -> None:
+        """
+        @brief  Mở hộp thoại chọn file.
+        @param  var: biến nhận đường dẫn
+        @param  title: tiêu đề hộp thoại
+        @param  filetypes: các loại file được chọn.
+        @retval None
+        """
         current = var.get().strip()
         init_dir = str(Path(current).parent) if current and Path(current).parent.is_dir() else None
         path = filedialog.askopenfilename(title=title, initialdir=init_dir, filetypes=filetypes)
@@ -1373,6 +1552,11 @@ class LockScopeApp(ctk.CTk):
             var.set(path)
 
     def _sync_ota_mode(self, mode: str) -> None:
+        """
+        @brief  Hiện ô nhập theo cách nạp đã chọn.
+        @param  mode: "Ký từ .bin" hoặc "Chọn file .sfw".
+        @retval None
+        """
         if mode == "Ký từ .bin":
             self._ota_sfw_frame.grid_forget()
             self._ota_bin_frame.grid(row=1, column=0, sticky="ew", padx=18, pady=(0, 12))
@@ -1387,6 +1571,14 @@ class LockScopeApp(ctk.CTk):
         tone: str = "muted",
         progress: float | None = None,
     ) -> None:
+        """
+        @brief  Khóa hoặc mở các nút của trang nạp và cập nhật trạng thái.
+        @param  busy: True: khóa các nút
+        @param  status_text: nội dung trạng thái, None để giữ nguyên
+        @param  tone: màu chữ theo PALETTE
+        @param  progress: tiến độ từ 0 đến 1, None để giữ nguyên.
+        @retval None
+        """
         self._ota_busy = busy
         state = "disabled" if busy else "normal"
         self._ota_check_btn.configure(state=state)
@@ -1399,6 +1591,11 @@ class LockScopeApp(ctk.CTk):
             self._ota_progress.set(max(0.0, min(1.0, progress)))
 
     def _make_ota_client(self) -> ota_client.OtaClient:
+        """
+        @brief  Tạo kết nối tới ESP32 từ thông tin đang nhập.
+        @param  None
+        @retval Đối tượng OtaClient.
+        """
         return ota_client.OtaClient(
             host=self._ota_host_var.get(),
             user=self._ota_user_var.get(),
@@ -1406,6 +1603,11 @@ class LockScopeApp(ctk.CTk):
         )
 
     def _build_sfw_from_bin(self) -> tuple[bytes, str]:
+        """
+        @brief  Kiểm tra các ô nhập rồi ký file .bin thành gói .sfw.
+        @param  None
+        @retval Nội dung gói và tên file gợi ý.
+        """
         bin_path = Path(self._ota_bin_var.get().strip())
         key_path = Path(self._ota_key_var.get().strip())
         ver_raw = self._ota_ver_var.get().strip()
@@ -1421,6 +1623,11 @@ class LockScopeApp(ctk.CTk):
         return pkg, f"{bin_path.stem}.sfw"
 
     def _export_ota_sfw(self) -> None:
+        """
+        @brief  Ký và lưu gói .sfw ra file, không nạp.
+        @param  None
+        @retval None
+        """
         try:
             pkg, default_name = self._build_sfw_from_bin()
         except Exception as exc:
@@ -1435,13 +1642,18 @@ class LockScopeApp(ctk.CTk):
         if not save_path:
             return
         Path(save_path).write_bytes(pkg)
-        self.service.store.log(f"[OTA] Đã xuất {Path(save_path).name} ({len(pkg)} bytes)")
+        edge.log(f"[OTA] Đã xuất {Path(save_path).name} ({len(pkg)} bytes)")
         self._ota_status_label.configure(
             text=f"Đã xuất {Path(save_path).name} ({len(pkg)} bytes).",
             text_color=PALETTE["good"],
         )
 
     def _format_ota_conn(self, st: dict) -> str:
+        """
+        @brief  Đổi trả lời của /api/status thành 1 dòng chữ.
+        @param  st: dữ liệu từ OtaClient.status().
+        @retval Dòng trạng thái.
+        """
         state_name = ota_client.OTA_STATES.get(st.get("st", 0), f"st={st.get('st')}")
         stm_ok = "kết nối" if st.get("stm32") else "chưa thấy"
         mqtt_ok = "OK" if st.get("mqtt") else "chưa"
@@ -1450,6 +1662,11 @@ class LockScopeApp(ctk.CTk):
         return f"FW hiện tại: v{st.get('ver', 0)} · Bootloader: {state_name} · STM32: {stm_ok} · MQTT ESP32: {mqtt_ok}{extra}"
 
     def _check_ota_status(self) -> None:
+        """
+        @brief  Kiểm tra kết nối ESP32 và version firmware của STM32.
+        @param  None
+        @retval None
+        """
         if self._ota_busy:
             return
         try:
@@ -1462,11 +1679,16 @@ class LockScopeApp(ctk.CTk):
         self._ota_conn_label.configure(text="Đang kết nối ESP32...", text_color=PALETTE["muted"])
 
         def worker() -> None:
+            """
+            @brief  Đọc trạng thái trong luồng riêng để cửa sổ không bị treo.
+            @param  None
+            @retval None
+            """
             try:
                 st = client.status()
             except Exception as exc:
                 msg = str(exc)
-                self.service.store.log(f"[OTA] Kiểm tra ESP32 lỗi: {msg}")
+                edge.log(f"[OTA] Kiểm tra ESP32 lỗi: {msg}")
                 self._ota_dispatch(
                     lambda: (
                         self._ota_conn_label.configure(text=msg, text_color=PALETTE["bad"]),
@@ -1475,7 +1697,7 @@ class LockScopeApp(ctk.CTk):
                 )
                 return
             summary = self._format_ota_conn(st)
-            self.service.store.log(f"[OTA] ESP32 {client.base_url}: FW v{st.get('ver', 0)}, st={st.get('st', 0)}")
+            edge.log(f"[OTA] ESP32 {client.base_url}: FW v{st.get('ver', 0)}, st={st.get('st', 0)}")
             self._ota_dispatch(
                 lambda: (
                     self._ota_conn_label.configure(text=summary, text_color=PALETTE["good"]),
@@ -1486,6 +1708,11 @@ class LockScopeApp(ctk.CTk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _start_ota_flash(self) -> None:
+        """
+        @brief  Chuẩn bị gói .sfw và gửi tới ESP32.
+        @param  None
+        @retval None
+        """
         if self._ota_busy:
             return
         try:
@@ -1506,60 +1733,60 @@ class LockScopeApp(ctk.CTk):
 
         if rescue and not messagebox.askyesno(
             "Xác nhận chế độ cứu hộ",
-            "Chế độ cứu hộ (?rescue=1) sẽ bỏ qua kiểm tra hạ phiên bản. Bạn chắc chắn muốn nạp?",
+            "Chế độ cứu hộ (?rescue=1) sẽ bỏ qua bắt tay UART khi STM32 không phản hồi (vẫn kiểm tra chữ ký và chống hạ cấp). Bạn chắc chắn muốn nạp?",
         ):
             return
 
         self._ota_set_busy(True, f"Đang tải {filename} ({len(pkg)} bytes) lên ESP32...", "blue", 0.05)
-        self.service.store.log(f"[OTA] Bắt đầu nạp {filename} ({len(pkg)} bytes) tới {client.base_url} (rescue={int(rescue)})")
-        stop_poll = threading.Event()
+        edge.log(f"[OTA] Bắt đầu nạp {filename} ({len(pkg)} bytes) tới {client.base_url} (rescue={int(rescue)})")
 
-        def poll_progress() -> None:
-            poller = ota_client.OtaClient(client.base_url, client.user, client.password, timeout=4.0)
-            while not stop_poll.wait(0.5) and not self._closing:
-                try:
-                    st = poller.status()
-                except Exception:
-                    continue
-                pct = max(0, min(100, int(st.get("pct", 0))))
-                st_code = int(st.get("st", 0))
-                st_label = ota_client.OTA_STATES.get(st_code, f"Trạng thái {st_code}")
-                self._ota_dispatch(
-                    lambda p=pct, lbl=st_label: (
-                        self._ota_progress.set(max(0.05, p / 100.0)),
-                        self._ota_status_label.configure(text=f"{lbl} ({p}%)...", text_color=PALETTE["blue"]),
-                    )
-                )
+        def show_progress(st: dict) -> None:
+            """
+            @brief  Hiện tiến độ nạp.
+            @param  st: trạng thái đọc từ ESP32.
+            @retval None
+            """
+            pct = max(0, min(100, int(st.get("pct", 0))))
+            text = f"{ota_client.OTA_STATES[st['st']]} ({pct}%)..."
+            self._ota_dispatch(lambda: self._ota_set_busy(True, text, "blue", max(0.05, pct / 100.0)))
 
         def worker() -> None:
-            threading.Thread(target=poll_progress, daemon=True).start()
+            """
+            @brief  Gửi gói trong luồng riêng rồi chờ đến khi có kết quả nạp.
+            @param  None
+            @retval None
+            """
             try:
                 client.upload_sfw(pkg, filename=filename, rescue=rescue)
-                st = client.status()
+                st = client.wait_flash(show_progress)
             except Exception as exc:
-                stop_poll.set()
                 msg = str(exc)
-                self.service.store.log(f"[OTA] Nạp thất bại: {msg}")
+                edge.log(f"[OTA] Nạp thất bại: {msg}")
                 self._ota_dispatch(
                     lambda: self._ota_set_busy(False, f"Nạp OTA thất bại: {msg}", "bad", 0.0)
                 )
                 return
 
-            stop_poll.set()
-            summary = self._format_ota_conn(st)
             flash_ms = st.get("flash_ms", 0)
-            ver = st.get("ver", 0)
-            self.service.store.log(f"[OTA] Nạp thành công v{ver} ({flash_ms} ms)")
+            edge.log(f"[OTA] Nạp thành công ({flash_ms} ms)")
+            # Không hiện version: STM32 vừa khởi động lại nên ESP32 chưa đọc được
             self._ota_dispatch(
                 lambda: (
-                    self._ota_conn_label.configure(text=summary, text_color=PALETTE["good"]),
-                    self._ota_set_busy(False, f"Nạp OTA thành công! Phiên bản mới: v{ver} ({flash_ms} ms).", "good", 1.0),
+                    self._ota_conn_label.configure(
+                        text="Bấm 'Kiểm tra ESP32' để xem phiên bản STM32 mới.", text_color=PALETTE["muted"]
+                    ),
+                    self._ota_set_busy(False, f"Nạp OTA thành công ({flash_ms} ms).", "good", 1.0),
                 )
             )
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_close(self) -> None:
+        """
+        @brief  Hủy hẹn giờ cập nhật và đóng cửa sổ.
+        @param  None
+        @retval None
+        """
         self._closing = True
         if self._after_id is not None:
             try:
@@ -1569,6 +1796,12 @@ class LockScopeApp(ctk.CTk):
         self.destroy()
 
 
+# Exported functions ----------------------------------------------------------
 def run_app(service: edge.EdgeService) -> None:
+    """
+    @brief  Mở cửa sổ và chạy đến khi người dùng đóng.
+    @param  service: nơi cung cấp dữ liệu và nhận lệnh.
+    @retval None
+    """
     app = LockScopeApp(service)
     app.mainloop()

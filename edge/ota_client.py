@@ -1,5 +1,11 @@
-"""Client HTTP Digest Auth nạp firmware STM32 qua ESP32-C3 bootloader."""
+"""
+******************************************************************************
+@file    ota_client.py
+@brief   Gửi gói firmware .sfw tới trang nạp của ESP32 qua HTTP (đăng nhập Digest).
+******************************************************************************
+"""
 
+# Imports ---------------------------------------------------------------------
 from __future__ import annotations
 
 import hashlib
@@ -7,27 +13,38 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Callable
 
 import fwsign
 
+# Exported constants ----------------------------------------------------------
+# Nội dung theo trường "st" của /api/status
 OTA_STATES = {
     0: "Sẵn sàng",
-    1: "Đang kết nối bootloader",
+    1: "Đang chờ STM32 đồng ý",
     2: "Đang nạp Flash STM32",
     3: "Nạp thành công",
     4: "Nạp thất bại",
 }
 
-DEFAULT_REL_BIN = "../STM32/.pio/build/genericSTM32F103C8/firmware.bin"
-DEFAULT_REL_CONFIG_H = "../STM32/include/comm_config.h"
-DEFAULT_KEY_NAMES = ("fw.key", "../STM32/include/fw.key")
+# Private constants -----------------------------------------------------------
+DEFAULT_REL_BIN = "../STM32/.pio/build/genericSTM32F103C8/firmware.bin"  # File do PlatformIO build ra
+DEFAULT_REL_CONFIG_H = "../STM32/include/comm_config.h"                  # Nơi khai báo version
+DEFAULT_KEY_NAMES = ("fw.key", "../STM32/include/fw.key")                # Các nơi tìm khóa ký
 
 
+# Private functions -----------------------------------------------------------
 def _parse_digest_challenge(header: str) -> dict[str, str]:
+    """
+    @brief  Tách các trường trong header WWW-Authenticate.
+    @param  header: nội dung header.
+    @retval Các trường realm, nonce, qop..., rỗng nếu không phải Digest.
+    """
     if not header.lower().startswith("digest "):
         return {}
     out: dict[str, str] = {}
@@ -36,8 +53,11 @@ def _parse_digest_challenge(header: str) -> dict[str, str]:
     return out
 
 
+# Exported types --------------------------------------------------------------
 class OtaClient:
-    """Giao tiếp với ESP32-C3 OTA web server qua HTTP Digest Auth."""
+    """
+    @brief  Giao tiếp với web server nạp firmware của ESP32-C3.
+    """
 
     def __init__(
         self,
@@ -46,6 +66,14 @@ class OtaClient:
         password: str = "",
         timeout: float = 15.0,
     ) -> None:
+        """
+        @brief  Lưu địa chỉ và tài khoản, chưa kết nối.
+        @param  host: địa chỉ IP hoặc URL của ESP32
+        @param  user: tên đăng nhập
+        @param  password: mật khẩu
+        @param  timeout: thời gian chờ tối đa, đơn vị giây.
+        @retval None
+        """
         raw = host.strip().rstrip("/")
         if not raw:
             raise ValueError("Chưa nhập địa chỉ IP hoặc URL của ESP32.")
@@ -55,11 +83,18 @@ class OtaClient:
         self.user = user.strip() or "admin"
         self.password = password
         self.timeout = timeout
-        self._challenge: dict[str, str] | None = None
-        self._nc = 0
+        self._challenge: dict[str, str] | None = None  # Thông tin Digest ESP32 gửi về, None: chưa có
+        self._nc = 0                                   # Số lần đã dùng nonce hiện tại
+        # Bỏ qua proxy của Windows vì ESP32 nằm trong mạng nội bộ
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _build_digest_auth(self, method: str, uri: str) -> str:
+        """
+        @brief  Tạo header Authorization, không gửi mật khẩu dạng rõ.
+        @param  method: phương thức HTTP
+        @param  uri: đường dẫn kèm tham số.
+        @retval Nội dung header.
+        """
         ch = self._challenge or {}
         realm = ch.get("realm", "")
         nonce = ch.get("nonce", "")
@@ -67,6 +102,7 @@ class OtaClient:
         qop = "auth" if "auth" in qop_opts else (qop_opts[0] if qop_opts else "")
         opaque = ch.get("opaque", "")
 
+        # Công thức theo RFC 2617: MD5(HA1:nonce:nc:cnonce:qop:HA2)
         ha1 = hashlib.md5(f"{self.user}:{realm}:{self.password}".encode("utf-8")).hexdigest()
         if ch.get("algorithm", "").lower() == "md5-sess":
             cnonce_init = os.urandom(8).hex()
@@ -100,11 +136,21 @@ class OtaClient:
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> str:
+        """
+        @brief  Gửi 1 yêu cầu HTTP và tự đăng nhập khi cần.
+        @param  method: phương thức HTTP
+        @param  path: đường dẫn kèm tham số
+        @param  body: nội dung gửi đi, None nếu không có
+        @param  headers: các header thêm vào
+        @param  timeout: thời gian chờ, None để dùng mặc định.
+        @retval Nội dung trả lời, báo RuntimeError nếu lỗi.
+        """
         url = f"{self.base_url}{path}"
         parsed = urllib.parse.urlsplit(url)
         uri = parsed.path + (f"?{parsed.query}" if parsed.query else "")
         t = timeout if timeout is not None else self.timeout
 
+        # Lần đầu có thể bị 401 để lấy nonce, lần 2 gửi lại kèm Authorization
         for attempt in range(2):
             hdrs = dict(headers or {})
             if self._challenge is not None:
@@ -121,6 +167,7 @@ class OtaClient:
                 finally:
                     exc.close()
 
+                # Đã có nonce còn hạn mà vẫn bị 401: sai tài khoản hoặc mật khẩu
                 if code == 401:
                     parsed_ch = _parse_digest_challenge(www_auth)
                     if attempt == 0 and parsed_ch and (self._challenge is None or parsed_ch.get("stale", "").lower() == "true"):
@@ -138,7 +185,11 @@ class OtaClient:
         raise RuntimeError("Không thể xác thực Digest với ESP32.")
 
     def status(self) -> dict:
-        """Đọc JSON trạng thái từ GET /api/status."""
+        """
+        @brief  Đọc trạng thái nạp (GET /api/status).
+        @param  None
+        @retval Các trường st, pct, ver, msg...
+        """
         text = self._request_text("GET", "/api/status", timeout=self.timeout)
         try:
             return json.loads(text)
@@ -151,7 +202,15 @@ class OtaClient:
         filename: str = "firmware.sfw",
         rescue: bool = False,
     ) -> None:
-        """Gửi gói .sfw lên POST /api/firmware[?rescue=1]."""
+        """
+        @brief  Gửi gói .sfw (POST /api/firmware[?rescue=1]).
+        @note   ESP32 trả lời ngay khi nhận gói hợp lệ, việc nạp vào STM32 chạy sau đó.
+                Muốn biết kết quả phải gọi wait_flash().
+        @param  data: nội dung gói .sfw
+        @param  filename: tên file
+        @param  rescue: True: cho phép nạp khi STM32 không trả lời.
+        @retval None
+        """
         if not data:
             raise ValueError("Dữ liệu .sfw rỗng.")
         if self._challenge is None:
@@ -160,6 +219,7 @@ class OtaClient:
 
         boundary = f"----LockScopeOTA{uuid.uuid4().hex}"
         safe_name = Path(filename or "firmware.sfw").name.replace('"', "")
+        # Đóng gói dạng multipart/form-data giống như form trên trang web
         body = (
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="fw"; filename="{safe_name}"\r\n'
@@ -178,9 +238,42 @@ class OtaClient:
             timeout=max(self.timeout, 30.0),
         )
 
+    def wait_flash(self, on_progress: Callable[[dict], None], lost_after: float = 30.0) -> dict:
+        """
+        @brief  Chờ ESP32 nạp xong STM32, gọi ngay sau upload_sfw().
+        @note   Lỗi mạng tạm thời được bỏ qua, chỉ dừng khi mất liên lạc quá lâu.
+        @param  on_progress: hàm nhận trạng thái mới trong lúc đang nạp
+        @param  lost_after: thời gian mất liên lạc tối đa, đơn vị giây.
+        @retval Trạng thái khi nạp thành công, báo RuntimeError nếu thất bại.
+        """
+        last_ok = time.monotonic()
+        while True:
+            try:
+                st = self.status()
+            except Exception as exc:
+                if time.monotonic() - last_ok >= lost_after:
+                    raise RuntimeError("Mất liên lạc với ESP32, chưa rõ kết quả nạp. Hãy xem màn hình ESP32.") from exc
+            else:
+                last_ok = time.monotonic()
+                code = st.get("st")
+                if code == 3:
+                    return st
+                if code == 4:
+                    raise RuntimeError(st.get("msg") or "ESP32 báo nạp thất bại.")
+                # Đang nạp mà về trạng thái 0 nghĩa là ESP32 đã khởi động lại
+                if code not in (1, 2):
+                    raise RuntimeError("ESP32 khởi động lại giữa chừng, firmware STM32 có thể chưa nạp xong.")
+                on_progress(st)
+            time.sleep(0.5)
 
+
+# Exported functions ----------------------------------------------------------
 def parse_version(text: str) -> int:
-    """Chuyển chuỗi phiên bản ('6', '6UL', '0x10002') thành số nguyên >= 0."""
+    """
+    @brief  Đổi chuỗi version ('6', '6UL', '0x10002') thành số.
+    @param  text: chuỗi người dùng nhập.
+    @retval Version, báo ValueError nếu sai.
+    """
     s = text.strip().rstrip("ULul")
     if not s:
         raise ValueError("Chưa nhập số phiên bản firmware.")
@@ -191,7 +284,13 @@ def parse_version(text: str) -> int:
 
 
 def sign_bin(key_path: Path, bin_path: Path, version: int) -> tuple[bytes, int, int]:
-    """Ký file .bin thành gói .sfw; trả về (sfw_bytes, bin_size, sfw_size)."""
+    """
+    @brief  Ký file .bin thành gói .sfw.
+    @param  key_path: file khóa bí mật
+    @param  bin_path: file firmware .bin
+    @param  version: version của firmware.
+    @retval Nội dung gói, kích thước file .bin và kích thước gói.
+    """
     fw = bin_path.read_bytes()
     try:
         key = fwsign.load_key(key_path)
@@ -202,7 +301,11 @@ def sign_bin(key_path: Path, bin_path: Path, version: int) -> tuple[bytes, int, 
 
 
 def detect_stm32_defaults(base_dir: Path) -> dict:
-    """Tự dò firmware.bin, key ký 64-hex và COMM_FIRMWARE_VERSION trong workspace."""
+    """
+    @brief  Tự tìm file firmware, khóa ký và version trong project.
+    @param  base_dir: thư mục edge.
+    @retval Các trường bin_file, key_file (rỗng nếu không thấy) và version (None nếu không thấy).
+    """
     bin_file = (base_dir / DEFAULT_REL_BIN).resolve()
     cfg_h = (base_dir / DEFAULT_REL_CONFIG_H).resolve()
 

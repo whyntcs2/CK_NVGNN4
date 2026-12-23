@@ -1,6 +1,19 @@
+/**
+  ******************************************************************************
+  * @file    fw_pubkey.h
+  * @brief   Khóa công khai ECDSA P-256 dùng để kiểm tra chữ ký gói firmware.
+  *          Khóa này không bí mật. Khóa riêng tương ứng chỉ nằm trên máy ký firmware.
+  ******************************************************************************
+  */
+
+/* Define to prevent recursive inclusion -------------------------------------*/
 #ifndef FW_PUBKEY_H
 #define FW_PUBKEY_H
 
+/* Exported constants --------------------------------------------------------*/
+/* Điểm không nén: 0x04
+   X (32 byte)
+   Y (32 byte) */
 static const unsigned char FW_PUBKEY[65] = {
     0x04, 0x56, 0xE7, 0x7A, 0x8C, 0x05, 0xE2, 0xC1, 0xB9, 0x3F, 0xEB, 0x31, 0xE3,
     0x6B, 0x72, 0x1C, 0x8D, 0x5A, 0xCC, 0x8E, 0xFD, 0x06, 0x19, 0x5B, 0x8A, 0x5F,
@@ -9,4 +22,4 @@ static const unsigned char FW_PUBKEY[65] = {
     0x37, 0xF1, 0xFA, 0xE6, 0x89, 0x93, 0x0E, 0x05, 0x16, 0x53, 0x2C, 0x10, 0x6C,
 };
 
-#endif
+#endif /* FW_PUBKEY_H */

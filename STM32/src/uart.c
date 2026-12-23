@@ -1,3 +1,11 @@
+/**
+  ******************************************************************************
+  * @file    uart.c
+  * @brief   Driver USART3 nối với AS608: gửi chờ bận, nhận bằng ngắt qua bộ đệm vòng.
+  ******************************************************************************
+  */
+
+/* Includes ------------------------------------------------------------------*/
 #include "uart.h"
 #include "stm32f10x_gpio.h"
 #include "stm32f10x_rcc.h"
@@ -5,13 +13,23 @@
 #include "misc.h"
 #include "task.h"
 
-#define UART_RX_SIZE    64U
+/* Private define ------------------------------------------------------------*/
+#define UART_RX_SIZE    64U /*!< Kích thước bộ đệm nhận */
+/* Tràn, nhiễu, sai khung, sai parity */
 #define UART_ERR_FLAGS  (USART_FLAG_ORE | USART_FLAG_NE | USART_FLAG_FE | USART_FLAG_PE)
 
-static uint8_t           ucRx[UART_RX_SIZE];
-static volatile uint16_t usHead, usTail;
-static TaskHandle_t      xRxTask = NULL;
+/* Private variables ---------------------------------------------------------*/
+static uint8_t           ucRx[UART_RX_SIZE]; /*!< Bộ đệm vòng: ISR ghi, task AS608 đọc */
+static volatile uint16_t usHead, usTail;     /*!< Vị trí ghi (ISR) và vị trí đọc (task) */
+static TaskHandle_t      xRxTask = NULL;     /*!< Task được đánh thức khi có byte */
 
+/* Exported functions --------------------------------------------------------*/
+/**
+  * @brief  Cấu hình PB10 (TX), PB11 (RX) và USART3 57600 8N1.
+  * @note   Chưa bật ngắt, xem uart_rx_start().
+  * @param  None
+  * @retval None
+  */
 void uart_cfg(void)
 {
     GPIO_InitTypeDef  gpio;
@@ -20,11 +38,13 @@ void uart_cfg(void)
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_USART3, ENABLE);
 
+    /* PB10 là TX: alternate function push-pull */
     gpio.GPIO_Pin   = GPIO_Pin_10;
     gpio.GPIO_Mode  = GPIO_Mode_AF_PP;
     gpio.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(GPIOB, &gpio);
 
+    /* PB11 là RX: ngõ vào kéo lên */
     gpio.GPIO_Pin   = GPIO_Pin_11;
     gpio.GPIO_Mode  = GPIO_Mode_IPU;
     GPIO_Init(GPIOB, &gpio);
@@ -40,6 +60,12 @@ void uart_cfg(void)
     USART_Cmd(USART3, ENABLE);
 }
 
+/**
+  * @brief  Bật ngắt nhận. Task gọi hàm này là task được đánh thức khi có byte.
+  * @note   Chỉ gọi trong task, sau khi scheduler chạy.
+  * @param  None
+  * @retval None
+  */
 void uart_rx_start(void)
 {
     NVIC_InitTypeDef nvic;
@@ -48,29 +74,41 @@ void uart_rx_start(void)
     usTail  = usHead;
 
     nvic.NVIC_IRQChannel                   = USART3_IRQn;
-    nvic.NVIC_IRQChannelPreemptionPriority = 6;
+    nvic.NVIC_IRQChannelPreemptionPriority = 6; /* Phải >= 5 vì ISR gọi API FreeRTOS */
     nvic.NVIC_IRQChannelSubPriority        = 0;
     nvic.NVIC_IRQChannelCmd                = ENABLE;
     NVIC_Init(&nvic);
     USART_ITConfig(USART3, USART_IT_RXNE, ENABLE);
 }
 
+/**
+  * @brief  Gửi 1 byte, chờ đến khi thanh ghi gửi trống.
+  * @param  usart: cổng UART
+  * @param  data: byte cần gửi.
+  * @retval None
+  */
 void uart_send_byte(USART_TypeDef *usart, uint8_t data)
 {
     while (USART_GetFlagStatus(usart, USART_FLAG_TXE) == RESET) {}
     USART_SendData(usart, data);
 }
 
+/**
+  * @brief  Nhận 1 byte, task bị Blocked trong lúc chờ.
+  * @param  data: nơi ghi byte nhận được
+  * @param  timeout_ms: thời gian chờ tối đa, đơn vị ms.
+  * @retval UART_OKE nếu có byte, UART_TIMEOUT nếu hết giờ.
+  */
 UART_Status uart_recv_byte(uint8_t *data, uint32_t timeout_ms)
 {
     TickType_t xStart   = xTaskGetTickCount();
-    TickType_t xTimeout = pdMS_TO_TICKS(timeout_ms) + 1U;
+    TickType_t xTimeout = pdMS_TO_TICKS(timeout_ms) + 1U; /* Cộng 1 tick vì tick đầu có thể gần hết */
     TickType_t xElapsed;
 
     for (;;) {
         if (usTail != usHead) {
             *data = ucRx[usTail];
-            __DMB();
+            __DMB(); /* Đọc xong dữ liệu rồi mới trả ô nhớ cho ISR */
             usTail = (uint16_t)((usTail + 1U) % UART_RX_SIZE);
             return UART_OKE;
         }
@@ -82,11 +120,22 @@ UART_Status uart_recv_byte(uint8_t *data, uint32_t timeout_ms)
     }
 }
 
+/**
+  * @brief  Bỏ toàn bộ byte đã nhận nhưng chưa đọc.
+  * @param  None
+  * @retval None
+  */
 void uart_flush_rx(void)
 {
     usTail = usHead;
 }
 
+/* Interrupt handlers --------------------------------------------------------*/
+/**
+  * @brief  Phục vụ ngắt nhận USART3: cất byte vào bộ đệm và đánh thức task.
+  * @param  None
+  * @retval None
+  */
 void USART3_IRQHandler(void)
 {
     BaseType_t xWoken = pdFALSE;
@@ -95,10 +144,11 @@ void USART3_IRQHandler(void)
     uint8_t    ucByte;
 
     if ((usSr & (USART_FLAG_RXNE | UART_ERR_FLAGS)) != 0U) {
+        /* Đọc SR rồi đọc DR để xóa cờ nhận và các cờ lỗi */
         ucByte = (uint8_t)USART3->DR;
         if ((usSr & UART_ERR_FLAGS) == 0U) {
             usNext = (uint16_t)((usHead + 1U) % UART_RX_SIZE);
-            if (usNext != usTail) {
+            if (usNext != usTail) { /* Bộ đệm đầy thì bỏ byte mới */
                 ucRx[usHead] = ucByte;
                 __DMB();
                 usHead = usNext;
