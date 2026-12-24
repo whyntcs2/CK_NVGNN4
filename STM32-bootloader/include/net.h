@@ -15,6 +15,7 @@
 
 /* Exported functions --------------------------------------------------------*/
 void     net_init(void);
+void     net_time_start(void);
 void     net_poll(void);
 uint8_t  net_wifi_ok(void);
 uint32_t net_epoch(void);

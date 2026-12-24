@@ -224,6 +224,7 @@ static void vTaskCloud(void *pvParameters)
     uint32_t ulNow;
     uint8_t  ucEverConnected = 0;
     uint8_t  ucConnFails     = 0;
+    uint8_t  ucTimeStarted   = 0;
 
     (void)pvParameters;
     Serial.println("[CLOUD] Task cloud chay");
@@ -246,6 +247,10 @@ static void vTaskCloud(void *pvParameters)
             ulConnRetry = CLOUD_RETRY_MIN_MS;
             vTaskDelay(1000 / portTICK_PERIOD_MS);
             continue;
+        }
+        if (!ucTimeStarted) {
+            ucTimeStarted = 1;
+            net_time_start();
         }
         ulNow = millis();
 

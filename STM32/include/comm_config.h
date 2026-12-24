@@ -11,7 +11,7 @@
 
 /* Exported constants --------------------------------------------------------*/
 #define COMM_DEVICE_ID          1UL             /*!< ID của khóa cửa, có trong IV và mọi bản tin */
-#define COMM_FIRMWARE_VERSION   6UL             /*!< Version firmware, báo cho ESP32 qua HELLO */
+#define COMM_FIRMWARE_VERSION   7UL             /*!< Version firmware, báo cho ESP32 qua HELLO */
 #define COMM_TASK_STACK         384U            /*!< Stack của task Comm, đơn vị word (4 byte) */
 #define COMM_LOG_QUEUE_LEN      12U             /*!< Số log chờ ACK giữ trong RAM */
 #define COMM_EVENT_QUEUE_LEN    6U              /*!< Số sự kiện chờ task điều khiển xử lý */
