@@ -428,6 +428,8 @@ static void prvUploadDone(void)
     }
     Serial.printf("[OTA] File hop le: %lu byte, CRC32 %08lx\n", (unsigned long)ulImageLen, (unsigned long)ulCrc);
 
+    /* Nhận và giải nén gói chặn loop(): đọc khung đang chờ trong UART trước khi xét kết nối */
+    link_poll();
     /* STM32 còn chạy thì phải xin phép; không trả lời thì chỉ nạp khi chọn cứu hộ */
     if (link_stm32_alive()) {
         usOtaSeq = link_send_ota_prepare(ulImageLen, ulCrc);

@@ -18,7 +18,7 @@ static uint8_t ucTimeShown = 0;   /*!< 1: đã in thông báo có giờ */
 
 /* Exported functions --------------------------------------------------------*/
 /**
-  * @brief  Bắt đầu kết nối WiFi và cấu hình NTP. Không chờ kết nối xong.
+  * @brief  Bắt đầu kết nối WiFi. Không chờ kết nối xong.
   * @param  None
   * @retval None
   */
@@ -30,8 +30,22 @@ void net_init(void)
 #if WIFI_LOW_TX_POWER
     WiFi.setTxPower(WIFI_POWER_8_5dBm);
 #endif
-    configTime(0, 0, NTP_SERVER_1, NTP_SERVER_2); /* Dùng giờ UTC, chỉ cộng múi giờ khi hiển thị */
     Serial.printf("[NET] Dang ket noi WiFi \"%s\"...\n", WIFI_SSID);
+}
+
+/**
+  * @brief  Bắt đầu đồng bộ giờ NTP. Task cloud gọi 1 lần khi vừa có WiFi, trước khi kết nối MQTT.
+  * @note   Lần hostByName() đầu tiên xóa cache DNS mà không khóa lwIP: nếu NTP đang tra DNS
+  *         thì ESP32 bị assert và khởi động lại. Vì vậy phải gọi nó trước khi bật NTP.
+  * @param  None
+  * @retval None
+  */
+void net_time_start(void)
+{
+    IPAddress xIp;
+
+    (void)WiFi.hostByName(NTP_SERVER_1, xIp);
+    configTime(0, 0, NTP_SERVER_1, NTP_SERVER_2); /* Dùng giờ UTC, chỉ cộng múi giờ khi hiển thị */
 }
 
 /**
