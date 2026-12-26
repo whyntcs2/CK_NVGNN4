@@ -11,8 +11,8 @@
 #define CONFIG_H
 
 /* WiFi and NTP --------------------------------------------------------------*/
-#define WIFI_SSID           "TEN_WIFI"
-#define WIFI_PASS           "MAT_KHAU_WIFI"
+#define WIFI_SSID           "****"
+#define WIFI_PASS           "****"
 
 /* Máy chủ giờ chính và dự phòng */
 #define NTP_SERVER_1        "pool.ntp.org"
