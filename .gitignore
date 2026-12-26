@@ -6,6 +6,10 @@ STM32-bootloader/include/config.h
 edge/config.ini
 edge/events.db
 edge/events.db-*
+# Firmware da build chua san khoa AES va PIN admin
+*.bin
+*.elf
+*.hex
 
 # Build artifacts / Python cache / Editor / Release packages
 **/.pio/
@@ -19,3 +23,4 @@ edge/*.exe
 edge/*.spec
 *.sfw
 *.zip
+~$*

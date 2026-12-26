@@ -324,6 +324,7 @@ def run(args: list[str]) -> None:
             if 1 <= scalar < curve_order:
                 break
         key = ec.derive_private_key(scalar, ec.SECP256R1())
+        key_path.parent.mkdir(parents=True, exist_ok=True)
         key_path.write_text(raw.hex() + "\n", encoding="utf-8")
         Path(header_out).write_text(pubkey_header(key), encoding="utf-8")
         print(f"Da tao khoa ky {key_out} (BI MAT) va khoa cong {header_out} (chep vao ESP32 include/)")

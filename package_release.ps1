@@ -17,6 +17,8 @@ try {
         if ($rel -match '^edge[\\/](build|dist)([\\/]|$)') { return $false }
         if ($rel -like '*.pyc' -or $rel -like '*.exe' -or $rel -like '*.spec') { return $false }
         if ($rel -match '^[^\\/]+\.zip$') { return $false }
+        # Firmware da build chua san khoa AES va PIN admin
+        if ($rel -match '\.(bin|elf|hex|sfw)$' -or $_.Name -like '~$*') { return $false }
         if ($rel -like 'STM32\keys\*.key' -or $rel -like 'STM32/keys/*.key') { return $false }
         if ($rel -ieq 'STM32\include\comm_key.h' -or $rel -ieq 'STM32/include/comm_key.h') { return $false }
         if ($rel -ieq 'STM32-bootloader\include\config.h' -or $rel -ieq 'STM32-bootloader/include/config.h') { return $false }
@@ -37,7 +39,7 @@ try {
 
     $leaked = Get-ChildItem -Path $stageDir -Recurse -File -Force | Where-Object {
         $rel = $_.FullName.Substring($stageDir.Length).TrimStart('\', '/')
-        ($_.Extension -ieq '.key') -or
+        ($_.Extension -in '.key', '.bin', '.elf', '.hex', '.sfw') -or
         ($rel -ieq 'STM32\include\comm_key.h') -or
         ($rel -ieq 'STM32-bootloader\include\config.h') -or
         ($rel -ieq 'edge\config.ini') -or
