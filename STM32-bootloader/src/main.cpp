@@ -37,6 +37,8 @@ void setup(void)
 {
     boot_init(); /* Phải gọi đầu tiên để BOOT0 = 0 và nhả chân reset của STM32 */
     Serial.begin(115200);
+    /* Mặc định mỗi lệnh in treo tới 2 giây nếu cắm USB mà không mở Serial Monitor, làm hỏng MQTT */
+    Serial.setTxTimeoutMs(1);
     display_init();
     /* Chờ cổng USB tối đa 3 giây, không cắm máy tính vẫn chạy tiếp */
     while (!Serial && millis() < 3000UL) {
